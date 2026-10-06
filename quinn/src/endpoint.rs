@@ -38,7 +38,7 @@ use rustc_hash::FxHashMap;
     any(feature = "aws-lc-rs", feature = "ring"),
 ))]
 use socket2::{Domain, Protocol, Socket, Type};
-use tokio::sync::{Notify, futures::Notified, mpsc};
+use tokio::sync::{Notify, Semaphore, futures::Notified, mpsc};
 use tracing::{Instrument, Span};
 use udp::{BATCH_SIZE, RecvMeta, is_msg_size_err};
 
@@ -103,7 +103,49 @@ impl Endpoint {
 
     /// Returns relevant stats from this Endpoint
     pub fn stats(&self) -> EndpointStats {
-        self.inner.state.lock().unwrap().stats
+        let state = self.inner.state.lock().unwrap();
+        let mut stats = state.stats;
+        let connections = &state.recv_state.connections;
+        stats.dropped_conn_datagrams = connections.dropped_conn;
+        stats.dropped_endpoint_datagrams = connections.dropped_endpoint;
+        stats.peak_conn_datagram_backlog = connections.peak_conn_backlog;
+        stats.peak_datagram_backlog = connections.peak_backlog;
+        stats
+    }
+
+    /// Preauthentication datagram budget: (endpoint backlog, endpoint capacity, per-connection capacity).
+    #[cfg(all(test, any(feature = "rustls-aws-lc-rs", feature = "rustls-ring")))]
+    pub(crate) fn datagram_backlog(&self) -> (usize, usize, usize) {
+        let state = self.inner.state.lock().unwrap();
+        let connections = &state.recv_state.connections;
+        (
+            connections.datagram_backlog(),
+            connections.endpoint_queue_capacity,
+            connections.connection_queue_capacity,
+        )
+    }
+
+    #[cfg(all(test, any(feature = "rustls-aws-lc-rs", feature = "rustls-ring")))]
+    pub(crate) fn failed_datagram_sends(&self) -> usize {
+        self.inner
+            .state
+            .lock()
+            .unwrap()
+            .recv_state
+            .connections
+            .failed_datagram_sends
+    }
+
+    /// Datagrams routed to a live connection (admitted, budget-dropped, or failed send).
+    #[cfg(all(test, any(feature = "rustls-aws-lc-rs", feature = "rustls-ring")))]
+    pub(crate) fn processed_datagrams(&self) -> usize {
+        self.inner
+            .state
+            .lock()
+            .unwrap()
+            .recv_state
+            .connections
+            .processed_datagrams
     }
 
     /// Helper to construct an endpoint for use with both incoming and outgoing connections
@@ -288,7 +330,9 @@ impl Endpoint {
         // Update connection socket references
         for sender in inner.recv_state.connections.senders.values() {
             // Ignoring errors from dropped connections
-            let _ = sender.send(ConnectionEvent::Rebind(inner.socket.create_sender()));
+            let _ = sender
+                .sender
+                .send(ConnectionEvent::Rebind(inner.socket.create_sender()));
         }
         if let Some(driver) = inner.driver.take() {
             // Ensure the driver can register for wake-ups from the new socket
@@ -331,7 +375,7 @@ impl Endpoint {
         endpoint.recv_state.connections.close = Some((error_code, reason.clone()));
         for sender in endpoint.recv_state.connections.senders.values() {
             // Ignoring errors from dropped connections
-            let _ = sender.send(ConnectionEvent::Close {
+            let _ = sender.sender.send(ConnectionEvent::Close {
                 error_code,
                 reason: reason.clone(),
             });
@@ -376,6 +420,14 @@ pub struct EndpointStats {
     pub refused_handshakes: u64,
     /// Cumulative number of Quic handshakes ignored on this [Endpoint]
     pub ignored_handshakes: u64,
+    /// Datagrams discarded because a connection's preauthentication queue was full
+    pub dropped_conn_datagrams: u64,
+    /// Datagrams discarded because the endpoint-wide preauthentication budget was exhausted
+    pub dropped_endpoint_datagrams: u64,
+    /// Highest preauthentication datagram backlog observed on any single connection
+    pub peak_conn_datagram_backlog: u64,
+    /// Highest preauthentication datagram backlog observed endpoint-wide
+    pub peak_datagram_backlog: u64,
 }
 
 /// A future that drives IO on an endpoint
@@ -628,6 +680,7 @@ impl State {
                 .senders
                 .get_mut(&ch)
                 .unwrap()
+                .sender
                 .send(ConnectionEvent::Proto(event));
         }
 
@@ -709,14 +762,120 @@ fn proto_ecn(ecn: udp::EcnCodepoint) -> proto::EcnCodepoint {
 #[derive(Debug)]
 struct ConnectionSet {
     /// Senders for communicating with the endpoint's connections
-    senders: FxHashMap<ConnectionHandle, mpsc::UnboundedSender<ConnectionEvent>>,
+    senders: FxHashMap<ConnectionHandle, ConnectionSender>,
+    /// Bound queued network input across all connections, before packet authentication.
+    datagram_budget: Arc<Semaphore>,
+    /// Capacity of the endpoint-wide preauthentication datagram budget
+    endpoint_queue_capacity: usize,
+    /// Capacity of each connection's preauthentication datagram queue
+    connection_queue_capacity: usize,
+    /// Datagrams dropped by the per-connection admission limit
+    dropped_conn: u64,
+    /// Datagrams dropped by the endpoint-wide admission limit
+    dropped_endpoint: u64,
+    /// High-water mark of any single connection's preauthentication queue
+    peak_conn_backlog: u64,
+    /// High-water mark of the endpoint-wide preauthentication queue
+    peak_backlog: u64,
+    #[cfg(test)]
+    failed_datagram_sends: usize,
+    #[cfg(test)]
+    processed_datagrams: usize,
     /// Stored to give out clones to new ConnectionInners
     sender: mpsc::UnboundedSender<(ConnectionHandle, EndpointEvent)>,
     /// Set if the endpoint has been manually closed
     close: Option<(VarInt, Bytes)>,
 }
 
+/// Smallest per-connection and endpoint-wide admission limits.
+///
+/// Floors allow small bursts on sockets with small receive batches. Larger capacities
+/// are derived from the receive-path envelope below.
+const CONNECTION_DATAGRAM_QUEUE_FLOOR: usize = 256;
+const ENDPOINT_DATAGRAM_QUEUE_FLOOR: usize = 1024;
+
+/// Upper bound on individual datagrams a single `poll_recv` can deliver.
+///
+/// The socket layer hands the endpoint up to [`BATCH_SIZE`] messages, and each message may
+/// carry up to `max_receive_segments` GRO-coalesced datagrams that are then split again.
+/// On Linux with UDP GRO that is `32 × 64 = 2048` packets from one syscall. Admission
+/// limits must cover at least one such envelope or a legitimate burst is discarded while
+/// the connection driver is mid-scheduling.
+fn max_recv_batch_datagrams(max_receive_segments: usize) -> usize {
+    BATCH_SIZE
+        .max(1)
+        .saturating_mul(max_receive_segments.max(1))
+}
+
+/// Per-connection preauthentication queue capacity.
+///
+/// Two full receive envelopes: a second GRO burst can arrive before the connection driver
+/// has been scheduled to drain the first.
+fn connection_datagram_queue_capacity(max_receive_segments: usize) -> usize {
+    max_recv_batch_datagrams(max_receive_segments)
+        .saturating_mul(2)
+        .max(CONNECTION_DATAGRAM_QUEUE_FLOOR)
+}
+
+/// Endpoint-wide preauthentication queue capacity.
+///
+/// Several connections may each hold a burst while drivers fall behind under overload.
+fn endpoint_datagram_queue_capacity(max_receive_segments: usize) -> usize {
+    max_recv_batch_datagrams(max_receive_segments)
+        .saturating_mul(8)
+        .max(ENDPOINT_DATAGRAM_QUEUE_FLOOR)
+}
+
+#[derive(Debug)]
+struct ConnectionSender {
+    sender: mpsc::UnboundedSender<ConnectionEvent>,
+    datagram_budget: Arc<Semaphore>,
+}
+
 impl ConnectionSet {
+    fn send_datagram(&mut self, handle: ConnectionHandle, event: proto::ConnectionEvent) {
+        let Some(sender) = self.senders.get(&handle) else {
+            return;
+        };
+        #[cfg(test)]
+        {
+            self.processed_datagrams += 1;
+        }
+        let Ok(connection_permit) = sender.datagram_budget.clone().try_acquire_owned() else {
+            self.dropped_conn += 1;
+            return;
+        };
+        let Ok(endpoint_permit) = self.datagram_budget.clone().try_acquire_owned() else {
+            self.dropped_endpoint += 1;
+            return;
+        };
+        let conn_backlog = self
+            .connection_queue_capacity
+            .saturating_sub(sender.datagram_budget.available_permits());
+        self.peak_conn_backlog = self.peak_conn_backlog.max(conn_backlog as u64);
+        let backlog = self
+            .endpoint_queue_capacity
+            .saturating_sub(self.datagram_budget.available_permits());
+        self.peak_backlog = self.peak_backlog.max(backlog as u64);
+        // Excess network input is dropped like a full socket receive buffer. Control events
+        // use the same channel without permits so close, rebind and CID updates remain reliable.
+        let result = sender.sender.send(ConnectionEvent::Datagram {
+            event,
+            permits: [connection_permit, endpoint_permit],
+        });
+        #[cfg(test)]
+        if result.is_err() {
+            self.failed_datagram_sends += 1;
+        }
+        drop(result);
+    }
+
+    #[cfg(all(test, any(feature = "rustls-aws-lc-rs", feature = "rustls-ring")))]
+    fn datagram_backlog(&self) -> usize {
+        self.endpoint_queue_capacity
+            .saturating_sub(self.datagram_budget.available_permits())
+    }
+
     fn insert(
         &mut self,
         handle: ConnectionHandle,
@@ -738,7 +897,13 @@ impl ConnectionSet {
             // transmit a handshake after the endpoint driver has stopped.
             true => drop(send),
             false => {
-                self.senders.insert(handle, send);
+                self.senders.insert(
+                    handle,
+                    ConnectionSender {
+                        sender: send,
+                        datagram_budget: Arc::new(Semaphore::new(self.connection_queue_capacity)),
+                    },
+                );
             }
         }
         Connecting::new(handle, conn, self.sender.clone(), recv, sender, runtime)
@@ -882,9 +1047,22 @@ impl RecvState {
             as usize
             * max_receive_segments;
         let recv_buf = vec![0; datagram_capacity * BATCH_SIZE];
+        let connection_queue_capacity = connection_datagram_queue_capacity(max_receive_segments);
+        let endpoint_queue_capacity = endpoint_datagram_queue_capacity(max_receive_segments);
         Self {
             connections: ConnectionSet {
                 senders: FxHashMap::default(),
+                datagram_budget: Arc::new(Semaphore::new(endpoint_queue_capacity)),
+                endpoint_queue_capacity,
+                connection_queue_capacity,
+                dropped_conn: 0,
+                dropped_endpoint: 0,
+                peak_conn_backlog: 0,
+                peak_backlog: 0,
+                #[cfg(test)]
+                failed_datagram_sends: 0,
+                #[cfg(test)]
+                processed_datagrams: 0,
                 sender,
                 close: None,
             },
@@ -959,12 +1137,7 @@ impl RecvState {
                                 Some(DatagramEvent::ConnectionEvent(handle, event)) => {
                                     // Ignoring errors from dropped connections that haven't yet been cleaned up
                                     received_connection_packet = true;
-                                    let _ = self
-                                        .connections
-                                        .senders
-                                        .get_mut(&handle)
-                                        .unwrap()
-                                        .send(ConnectionEvent::Proto(event));
+                                    self.connections.send_datagram(handle, event);
                                 }
                                 Some(DatagramEvent::Response(transmit)) => {
                                     respond(transmit, &response_buffer, sender);
@@ -1182,5 +1355,58 @@ mod tests {
         ) -> Poll<io::Result<()>> {
             unreachable!("ignored receive errors must not produce responses")
         }
+    }
+}
+
+#[cfg(test)]
+mod admission_limit_tests {
+    use super::*;
+
+    /// One GRO receive envelope is `BATCH_SIZE` messages × 64 coalesced datagrams
+    /// (`UDP_GRO_CNT_MAX` on Linux). On Linux that is 2048; on Windows `BATCH_SIZE` is 1.
+    #[test]
+    fn recv_batch_covers_gro_envelope() {
+        let gro_batch = max_recv_batch_datagrams(64);
+        assert_eq!(gro_batch, BATCH_SIZE.max(1) * 64);
+    }
+
+    /// A single GRO burst must fit in both admission limits, otherwise legitimate
+    /// packets are discarded while the connection driver is mid-scheduling.
+    #[test]
+    fn admission_limits_cover_one_recv_batch() {
+        for segments in [1, 8, 32, 64] {
+            let batch = max_recv_batch_datagrams(segments);
+            let conn = connection_datagram_queue_capacity(segments);
+            let endpoint = endpoint_datagram_queue_capacity(segments);
+            assert!(
+                conn >= batch,
+                "connection capacity {conn} < batch {batch} (segments={segments})"
+            );
+            assert!(
+                endpoint >= batch,
+                "endpoint capacity {endpoint} < batch {batch} (segments={segments})"
+            );
+            assert!(endpoint >= conn);
+        }
+    }
+
+    /// Sparse platforms keep the historical floors.
+    #[test]
+    fn admission_limit_floors() {
+        assert_eq!(
+            connection_datagram_queue_capacity(1),
+            CONNECTION_DATAGRAM_QUEUE_FLOOR
+        );
+        assert_eq!(
+            endpoint_datagram_queue_capacity(1),
+            ENDPOINT_DATAGRAM_QUEUE_FLOOR
+        );
+    }
+
+    /// Two GRO envelopes on one connection: that is the designed slack before drops.
+    #[test]
+    fn connection_capacity_allows_two_gro_bursts() {
+        let batch = max_recv_batch_datagrams(64);
+        assert!(connection_datagram_queue_capacity(64) >= 2 * batch);
     }
 }

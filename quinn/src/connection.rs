@@ -263,9 +263,12 @@ impl ConnectionDriver {
 
 impl Drop for ConnectionDriver {
     fn drop(&mut self) {
-        // Drop the sender to avoid keeping the endpoint socket open
         if let Some(mut conn) = self.conn.state.lock_for_drop("drop") {
+            // Drop the sender to avoid keeping the endpoint socket open
             conn.sender = None;
+            // Application handles can outlive the driver. Drop queued datagrams and their
+            // endpoint-wide permits even if the driver was cancelled before its next poll.
+            conn.conn_events.take();
         }
     }
 }
@@ -279,6 +282,7 @@ impl Future for ConnectionDriver {
 
         if let Err(e) = conn.process_conn_events(&self.conn.shared, cx) {
             conn.terminate(e, &self.conn.shared);
+            conn.conn_events.take();
             return Poll::Ready(Ok(()));
         }
         let mut keep_going = conn.drive_transmit(cx).inspect_err(|_| {
@@ -286,6 +290,7 @@ impl Future for ConnectionDriver {
             if !conn.inner.is_closed() {
                 conn.implicit_close(&self.conn.shared);
             }
+            conn.conn_events.take();
         })?;
         // If a timer expires, there might be more to transmit. When we transmit something, we
         // might need to reset a timer. Hence, we must loop until neither happens.
@@ -308,6 +313,7 @@ impl Future for ConnectionDriver {
         if conn.error.is_none() {
             unreachable!("drained connections always have an error");
         }
+        conn.conn_events.take();
         Poll::Ready(Ok(()))
     }
 }
@@ -1179,7 +1185,7 @@ pub(crate) struct State {
     handshake_confirmed: bool,
     timer: Option<Pin<Box<dyn AsyncTimer>>>,
     timer_deadline: Option<Instant>,
-    conn_events: mpsc::UnboundedReceiver<ConnectionEvent>,
+    conn_events: Option<mpsc::UnboundedReceiver<ConnectionEvent>>,
     endpoint_events: mpsc::UnboundedSender<(ConnectionHandle, EndpointEvent)>,
     pub(crate) blocked_writers: FxHashMap<StreamId, Waker>,
     pub(crate) blocked_readers: FxHashMap<StreamId, Waker>,
@@ -1217,7 +1223,7 @@ impl State {
             handshake_confirmed: false,
             timer: None,
             timer_deadline: None,
-            conn_events,
+            conn_events: Some(conn_events),
             endpoint_events,
             blocked_writers: FxHashMap::default(),
             blocked_readers: FxHashMap::default(),
@@ -1301,13 +1307,22 @@ impl State {
         cx: &mut Context<'_>,
     ) -> Result<(), ConnectionError> {
         loop {
-            match self.conn_events.poll_recv(cx) {
+            let Some(conn_events) = self.conn_events.as_mut() else {
+                // Queued datagrams and their permits were already released (driver drop,
+                // completion, or failure). Treat as an empty channel.
+                return Ok(());
+            };
+            match conn_events.poll_recv(cx) {
                 Poll::Ready(Some(ConnectionEvent::Rebind(sender))) => {
                     self.sender = Some(sender);
                     self.inner.local_address_changed();
                 }
                 Poll::Ready(Some(ConnectionEvent::Proto(event))) => {
                     self.inner.handle_event(event);
+                }
+                Poll::Ready(Some(ConnectionEvent::Datagram { event, permits })) => {
+                    self.inner.handle_event(event);
+                    drop(permits);
                 }
                 Poll::Ready(Some(ConnectionEvent::Close { reason, error_code })) => {
                     self.close(error_code, reason, shared);
