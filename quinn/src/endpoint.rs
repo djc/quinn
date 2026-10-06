@@ -322,7 +322,12 @@ impl Endpoint {
     /// On error, the old UDP socket is retained.
     pub fn rebind_abstract(&self, socket: Box<dyn AsyncUdpSocket>) -> io::Result<()> {
         let addr = socket.local_addr()?;
+        let max_receive_segments = socket.max_receive_segments();
         let mut inner = self.inner.state.lock().unwrap();
+        inner
+            .recv_state
+            .connections
+            .grow_datagram_queues(max_receive_segments);
         inner.prev_socket = Some(mem::replace(&mut inner.socket, socket));
         inner.sender = inner.socket.create_sender();
         inner.ipv6 = addr.is_ipv6();
@@ -874,6 +879,25 @@ impl ConnectionSet {
     fn datagram_backlog(&self) -> usize {
         self.endpoint_queue_capacity
             .saturating_sub(self.datagram_budget.available_permits())
+    }
+
+    fn grow_datagram_queues(&mut self, max_receive_segments: usize) {
+        // Keep permits attached to queued datagrams when a new socket allows larger bursts.
+        // Never shrink: the old socket may still receive, and existing queues may still be full.
+        let capacity = connection_datagram_queue_capacity(max_receive_segments);
+        if capacity > self.connection_queue_capacity {
+            let additional = capacity - self.connection_queue_capacity;
+            for sender in self.senders.values() {
+                sender.datagram_budget.add_permits(additional);
+            }
+            self.connection_queue_capacity = capacity;
+        }
+        let capacity = endpoint_datagram_queue_capacity(max_receive_segments);
+        if capacity > self.endpoint_queue_capacity {
+            self.datagram_budget
+                .add_permits(capacity - self.endpoint_queue_capacity);
+            self.endpoint_queue_capacity = capacity;
+        }
     }
 
     fn insert(

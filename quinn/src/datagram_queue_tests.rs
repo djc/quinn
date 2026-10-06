@@ -160,6 +160,50 @@ async fn rebind_reaches_a_full_queue_and_replaces_sender() {
 }
 
 #[tokio::test]
+async fn rebind_grows_limits_while_preserving_held_permits() {
+    let _guard = subscribe();
+    let (fixture, _client, _server) = Fixture::new(1, 0).await;
+    fixture.inject_queue.lock().unwrap().injected_only = true;
+    drain(&fixture.parking, &fixture.server).await;
+    fixture.flood(64).await;
+    let (held, old_endpoint, old_connection) = fixture.server.datagram_backlog();
+    assert_eq!(held, 64);
+
+    // Each 16-segment meta fits even in the original socket's receive buffer.
+    // On Linux the full envelope exceeds the old 256-datagram connection limit.
+    const SEGMENTS: usize = 16;
+    let socket = test_socket(SEGMENTS, 0);
+    socket.queue.lock().unwrap().injected_only = true;
+    fixture.server.rebind_abstract(socket.socket).unwrap();
+    let (backlog, endpoint_capacity, connection_capacity) = fixture.server.datagram_backlog();
+    assert_eq!(backlog, held, "growing budgets must preserve held permits");
+    let envelope = udp::BATCH_SIZE * SEGMENTS;
+    assert!(connection_capacity >= old_connection.max(2 * envelope));
+    assert!(endpoint_capacity >= old_endpoint.max(8 * envelope));
+    inject(
+        &socket.queue,
+        fixture.client.local_addr().unwrap(),
+        &short_packet(&[]),
+        envelope,
+        SEGMENTS,
+    );
+    queue_settled(&socket.queue).await;
+    assert_eq!(fixture.server.datagram_backlog().0, held + envelope);
+    assert_eq!(fixture.server.stats().dropped_conn_datagrams, 0);
+    assert_eq!(fixture.server.stats().dropped_endpoint_datagrams, 0);
+
+    // Shrinking socket capabilities must not revoke queued permits or wrap counters.
+    let smaller = test_socket(1, 0);
+    smaller.queue.lock().unwrap().injected_only = true;
+    fixture.server.rebind_abstract(smaller.socket).unwrap();
+    assert_eq!(
+        fixture.server.datagram_backlog(),
+        (held + envelope, endpoint_capacity, connection_capacity)
+    );
+    drain(&fixture.parking, &fixture.server).await;
+}
+
+#[tokio::test]
 async fn transmit_failure_ends_driver_and_releases_permits() {
     let _guard = subscribe();
     let (fixture, client, server) = Fixture::new(1, 0).await;
