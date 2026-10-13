@@ -2,7 +2,7 @@ use std::{
     any::Any,
     fmt,
     future::Future,
-    io,
+    io, iter,
     net::{IpAddr, SocketAddr},
     pin::Pin,
     sync::{
@@ -534,25 +534,38 @@ impl Connection {
 
     /// Transmit `data` as an unreliable, unordered application datagram
     ///
+    /// See also [`Connection::send_datagrams`].
+    pub fn send_datagram(&self, data: Bytes) -> Result<(), SendDatagramError> {
+        self.send_datagrams(iter::once(data)).map(|_| ())
+    }
+
+    /// Transmit several datagrams as unreliable, unordered application datagrams
+    ///
     /// Application datagrams are a low-level primitive. They may be lost or delivered out of order,
     /// and `data` must both fit inside a single QUIC packet and be smaller than the maximum
     /// dictated by the peer.
     ///
-    /// Previously queued datagrams which are still unsent may be discarded to make space for this
-    /// datagram, in order of oldest to newest.
-    pub fn send_datagram(&self, data: Bytes) -> Result<(), SendDatagramError> {
-        let conn = &mut *self.0.state.lock("send_datagram");
+    /// Previously queued datagrams which are still unsent may be discarded to make space for these
+    /// datagrams, in order of oldest to newest.
+    ///
+    /// Returns the number of datagrams queued.
+    pub fn send_datagrams(
+        &self,
+        datas: impl IntoIterator<Item = Bytes>,
+    ) -> Result<usize, SendDatagramError> {
+        let conn = &mut *self.0.state.lock("send_datagrams");
         if let Some(x) = &conn.error {
             return Err(SendDatagramError::ConnectionLost(x.clone()));
         }
+
         use proto::SendDatagramError::*;
-        match conn.inner.datagrams().send(data, true) {
-            Ok(()) => {
+        match conn.inner.datagrams().send_many(datas, true) {
+            Ok(queued) => {
                 conn.wake();
-                Ok(())
+                Ok(queued)
             }
             Err(e) => Err(match e {
-                Blocked(..) => unreachable!(),
+                Blocked(..) => unreachable!("blocked datagrams are dropped"),
                 UnsupportedByPeer => SendDatagramError::UnsupportedByPeer,
                 Disabled => SendDatagramError::Disabled,
                 TooLarge => SendDatagramError::TooLarge,

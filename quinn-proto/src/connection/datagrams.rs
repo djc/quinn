@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::{collections::VecDeque, iter};
 
 use bytes::Bytes;
 use thiserror::Error;
@@ -21,11 +21,28 @@ impl Datagrams<'_> {
     /// If `drop` is true, previously queued datagrams which are still unsent may be discarded to
     /// make space for this datagram, in order of oldest to newest. If `drop` is false, and there
     /// isn't enough space due to previously queued datagrams, this function will return
-    /// `SendDatagramError::Blocked`. `Event::DatagramsUnblocked` will be emitted once datagrams
+    /// [`SendDatagramError::Blocked`]. [`Event::DatagramsUnblocked`] will be emitted once datagrams
     /// have been sent.
     ///
     /// Returns `Err` iff a `len`-byte datagram cannot currently be sent.
     pub fn send(&mut self, data: Bytes, drop: bool) -> Result<(), SendDatagramError> {
+        self.send_many(iter::once(data), drop).map(|_| ())
+    }
+
+    /// Queue multiple unreliable, unordered datagrams for immediate transmission
+    ///
+    /// If `drop` is true, previously queued datagrams which are still unsent may be discarded to
+    /// make space for a datagram, in order of oldest to newest. If `drop` is false, and there isn't
+    /// enough space due to previously queued datagrams, the first datagram that cannot be
+    /// queued is returned inside [`SendDatagramError::Blocked`], and all datagrams before it are
+    /// already queued. [`Event::DatagramsUnblocked`] will be emitted once datagrams have been sent.
+    ///
+    /// Returns the number of datagrams queued.
+    pub fn send_many<I: IntoIterator<Item = Bytes>>(
+        &mut self,
+        datas: I,
+        drop: bool,
+    ) -> Result<usize, SendDatagramError> {
         if self.conn.config.datagram_receive_buffer_size.is_none() {
             return Err(SendDatagramError::Disabled);
         }
@@ -33,23 +50,29 @@ impl Datagrams<'_> {
             .max_size()
             .ok_or(SendDatagramError::UnsupportedByPeer)?;
         let send_buffer_size = self.conn.config.datagram_send_buffer_size;
-        if data.len() > Ord::min(max, send_buffer_size) {
-            return Err(SendDatagramError::TooLarge);
-        }
-        if drop {
-            self.conn
+
+        let mut queued = 0;
+
+        for data in datas {
+            if data.len() > Ord::min(max, send_buffer_size) {
+                return Err(SendDatagramError::TooLarge);
+            }
+            if drop {
+                self.conn
+                    .datagrams
+                    .make_space_for(data.len(), send_buffer_size);
+            } else if !self
+                .conn
                 .datagrams
-                .make_space_for(data.len(), send_buffer_size);
-        } else if !self
-            .conn
-            .datagrams
-            .has_send_buffer_space(data.len(), send_buffer_size)
-        {
-            self.conn.datagrams.send_blocked = true;
-            return Err(SendDatagramError::Blocked(data));
+                .has_send_buffer_space(data.len(), send_buffer_size)
+            {
+                self.conn.datagrams.send_blocked = true;
+                return Err(SendDatagramError::Blocked(data));
+            }
+            self.conn.datagrams.outgoing.push_back(Datagram { data });
+            queued += 1;
         }
-        self.conn.datagrams.outgoing.push_back(Datagram { data });
-        Ok(())
+        Ok(queued)
     }
 
     /// Discard queued datagrams that no longer fit the active path, waking blocked senders.
