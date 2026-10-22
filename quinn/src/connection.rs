@@ -263,13 +263,14 @@ impl ConnectionDriver {
 
 impl Drop for ConnectionDriver {
     fn drop(&mut self) {
-        if let Some(mut conn) = self.conn.state.lock_for_drop("drop") {
-            // Drop the sender to avoid keeping the endpoint socket open
-            conn.sender = None;
-            // Application handles can outlive the driver. Drop queued datagrams and their
-            // endpoint-wide permits even if the driver was cancelled before its next poll.
-            conn.conn_events.take();
-        }
+        // A panic while polling can poison the state. Cleanup must still release the
+        // endpoint-wide datagram permits without a second panic during unwinding.
+        let mut conn = self.conn.state.lock_unpoisoned("drop");
+        // Drop the sender to avoid keeping the endpoint socket open
+        conn.sender = None;
+        // Application handles can outlive the driver. Drop queued datagrams and their
+        // endpoint-wide permits even if the driver was cancelled before its next poll.
+        conn.conn_events.take();
     }
 }
 

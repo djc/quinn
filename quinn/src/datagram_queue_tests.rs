@@ -218,6 +218,42 @@ async fn transmit_failure_ends_driver_and_releases_permits() {
 }
 
 #[tokio::test]
+async fn transmit_panic_releases_permits_without_aborting() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    let (fixture, _client, server) = Fixture::new(1, 0).await;
+    let server_clone = server.clone();
+    fixture.inject_queue.lock().unwrap().injected_only = true;
+    let (_, _, capacity) = fixture.server.datagram_backlog();
+    fixture.flood(capacity).await;
+    assert_eq!(fixture.server.datagram_backlog().0, capacity);
+    fixture.send.panic_on_send.store(true, Ordering::SeqCst);
+    server.close(0u32.into(), b"transmit panic");
+
+    // Poll outside the parking mutex so only the connection state becomes poisoned.
+    // The full queue exceeds the cooperative receive budget, leaving permits queued
+    // when the sender panics and the async task drops its driver during unwinding.
+    let mut driver = fixture.parking.parked.lock().unwrap().pop().unwrap();
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let mut cx = Context::from_waker(Waker::noop());
+        driver.as_mut().poll(&mut cx)
+    }));
+    drop(driver);
+    let backlog = fixture.server.datagram_backlog().0;
+
+    // Normal application access still rejects poisoned state. Catch any panics from
+    // handle teardown separately so they do not mask the driver's behavior.
+    let _ = catch_unwind(AssertUnwindSafe(|| drop(server)));
+    let _ = catch_unwind(AssertUnwindSafe(|| drop(server_clone)));
+    let panic = result.expect_err("the sender panic must reach the runtime boundary");
+    assert_eq!(
+        panic.downcast_ref::<&str>(),
+        Some(&"injected transmit panic")
+    );
+    assert_eq!(backlog, 0, "unwinding must release all queued permits");
+}
+
+#[tokio::test]
 async fn endpoint_loss_ends_driver_and_releases_permits() {
     let _guard = subscribe();
     let (fixture, client, server) = Fixture::new(1, 0).await;
@@ -668,6 +704,7 @@ struct SendState {
     attempts: AtomicUsize,
     fail: AtomicBool,
     failures: AtomicUsize,
+    panic_on_send: AtomicBool,
 }
 
 struct TestSocketSetup {
@@ -777,6 +814,10 @@ impl UdpSender for TestSender {
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<()>> {
         self.send.attempts.fetch_add(1, Ordering::SeqCst);
+        assert!(
+            !self.send.panic_on_send.load(Ordering::SeqCst),
+            "injected transmit panic"
+        );
         if self.send.fail.load(Ordering::SeqCst) {
             self.send.failures.fetch_add(1, Ordering::SeqCst);
             return Poll::Ready(Err(io::Error::other("injected transmit failure")));

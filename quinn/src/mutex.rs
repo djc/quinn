@@ -68,6 +68,17 @@ mod tracking {
                 purpose,
             })
         }
+
+        /// Acquires the lock even if poisoned, for cleanup during unwinding.
+        ///
+        /// The protected state may be inconsistent. This does not clear the poison.
+        pub(crate) fn lock_unpoisoned(&self, purpose: &'static str) -> MutexGuard<'_, T> {
+            MutexGuard {
+                guard: self.inner.lock().unwrap_or_else(|err| err.into_inner()),
+                start_time: Instant::now(),
+                purpose,
+            }
+        }
     }
 
     pub(crate) struct MutexGuard<'a, T> {
@@ -147,6 +158,15 @@ mod non_tracking {
             Some(MutexGuard {
                 guard: self.inner.lock().ok()?,
             })
+        }
+
+        /// Acquires the lock even if poisoned, for cleanup during unwinding.
+        ///
+        /// The protected state may be inconsistent. This does not clear the poison.
+        pub(crate) fn lock_unpoisoned(&self, _purpose: &'static str) -> MutexGuard<'_, T> {
+            MutexGuard {
+                guard: self.inner.lock().unwrap_or_else(|err| err.into_inner()),
+            }
         }
     }
 
