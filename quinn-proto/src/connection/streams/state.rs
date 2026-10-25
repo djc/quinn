@@ -295,7 +295,7 @@ impl StreamsState {
         Ok(self.add_read_credits(new_bytes))
     }
 
-    /// Process incoming RESET_STREAM frame
+    /// Process incoming RESET_STREAM or RESET_STREAM_AT frame
     ///
     /// If successful, returns whether a `MAX_DATA` frame needs to be transmitted
     #[allow(unreachable_pub)] // fuzzing only
@@ -307,10 +307,17 @@ impl StreamsState {
             id,
             error_code,
             final_offset,
+            reliable_size,
         } = frame;
         self.validate_receive_id(id).inspect_err(|_| {
             debug!("received illegal RESET_STREAM frame");
         })?;
+        if reliable_size.is_some_and(|size| size > final_offset) {
+            // Frame decoding rejects this already. Flow control accounting relies on it.
+            return Err(TransportError::FRAME_ENCODING_ERROR(
+                "reliable size exceeds final size",
+            ));
+        }
 
         self.insert_remote(id);
 
@@ -324,20 +331,35 @@ impl StreamsState {
         };
 
         // State transition
-        if !rs.reset(
+        let was_reset = rs.state.is_reset();
+        let Some(abandoned) = rs.reset(
             error_code,
             final_offset,
+            reliable_size,
             self.data_recvd,
             self.local_max_data,
-        )? {
+        )?
+        else {
             // Redundant reset
             return Ok(ShouldTransmit(false));
+        };
+        if was_reset {
+            // The reliable size shrank, which may unblock a reader and discard unread data
+            self.events.push_back(StreamEvent::Readable { id });
+            return Ok(self.add_read_credits(abandoned));
         }
         let bytes_read = rs.assembler.bytes_read();
         let stopped = rs.stopped;
         let end = rs.end;
-        // Stopped streams have already returned read credits up to their highest offset.
-        let credited = if stopped { end } else { bytes_read };
+        // Stopped streams have already returned read credits up to their highest offset. Otherwise,
+        // unread data before the reliable size will still be delivered: it stays subject to flow
+        // control, so that the receive window keeps bounding the data buffered for the
+        // application, and is credited as it is read.
+        let credited = if stopped {
+            end
+        } else {
+            bytes_read + rs.unread_before_truncation()
+        };
         if stopped {
             // Stopped streams should be disposed immediately on reset
             let rs = self.recv.remove(&id).flatten().unwrap();
@@ -346,12 +368,12 @@ impl StreamsState {
             self.events.push_back(StreamEvent::Readable { id });
         }
 
-        // Update connection-level flow control
+        // Update connection-level flow control. `end` and `credited` never exceed the final size,
+        // so this won't underflow.
+        self.data_recvd = self
+            .data_recvd
+            .saturating_add(u64::from(final_offset) - end);
         Ok(if credited != final_offset.into_inner() {
-            // credited is always <= end, so this won't underflow.
-            self.data_recvd = self
-                .data_recvd
-                .saturating_add(u64::from(final_offset) - end);
             self.add_read_credits(u64::from(final_offset) - credited)
         } else {
             ShouldTransmit(false)
@@ -448,6 +470,7 @@ impl StreamsState {
                 id,
                 error_code,
                 final_offset: VarInt::try_from(stream.offset()).expect("impossibly large offset"),
+                reliable_size: None,
             }
             .encode(buf);
             stats.reset_stream += 1;
@@ -1053,6 +1076,7 @@ mod tests {
         connection::State as ConnState, connection::Streams,
     };
     use bytes::Bytes;
+    use std::ops::Range;
 
     fn make(side: Side) -> StreamsState {
         StreamsState::new(
@@ -1287,6 +1311,7 @@ mod tests {
                     id,
                     error_code: 0u32.into(),
                     final_offset: 4096u32.into(),
+                    reliable_size: None,
                 })
                 .unwrap(),
             ShouldTransmit(false)
@@ -1338,6 +1363,7 @@ mod tests {
                     id,
                     error_code: 0u32.into(),
                     final_offset: 4096u32.into(),
+                    reliable_size: None,
                 })
                 .unwrap(),
             ShouldTransmit(false)
@@ -1356,6 +1382,7 @@ mod tests {
                     id,
                     error_code: 0u32.into(),
                     final_offset: 4096u32.into(),
+                    reliable_size: None,
                 })
                 .unwrap(),
             ShouldTransmit(false)
@@ -1367,6 +1394,7 @@ mod tests {
                     id,
                     error_code: 0u32.into(),
                     final_offset: 4096u32.into(),
+                    reliable_size: None,
                 })
                 .unwrap(),
             ShouldTransmit(false)
@@ -1388,6 +1416,7 @@ mod tests {
             id: StreamId::new(Side::Server, Dir::Uni, 0),
             error_code: 0u32.into(),
             final_offset: final_offset.into(),
+            reliable_size: None,
         };
         // The stream is reset before any of its data arrives. Its final size counts against the
         // receive window, and is credited back at once, as none of it will be read.
@@ -1522,6 +1551,7 @@ mod tests {
                         id,
                         error_code: 0u32.into(),
                         final_offset: final_offset.into(),
+                        reliable_size: None,
                     })
                     .unwrap(),
                 ShouldTransmit(false)
@@ -1590,6 +1620,7 @@ mod tests {
                     id: StreamId::new(Side::Server, Dir::Uni, 0),
                     error_code: 0u32.into(),
                     final_offset: VarInt::MAX,
+                    reliable_size: None,
                 })
                 .unwrap_err()
                 .code,
@@ -1935,6 +1966,867 @@ mod tests {
         assert!(!server.can_send_stream_data());
     }
 
+    /// Data written to RESET_STREAM_AT test streams
+    const MSG: &[u8] = b"hello world";
+    const FINAL_SIZE: u64 = MSG.len() as u64;
+    /// Reliable size used by RESET_STREAM_AT tests, covering "hello"
+    const RELIABLE_SIZE: u64 = 5;
+    const ERROR: VarInt = VarInt(7);
+    const OTHER_ERROR: VarInt = VarInt(8);
+
+    /// A RESET_STREAM_AT frame for a stream carrying `MSG`
+    fn reset_at_frame(error_code: VarInt, reliable_size: u64) -> frame::ResetStream {
+        frame::ResetStream {
+            id: StreamId::new(Side::Server, Dir::Uni, 0),
+            error_code,
+            final_offset: VarInt(FINAL_SIZE),
+            reliable_size: Some(VarInt(reliable_size)),
+        }
+    }
+
+    fn msg(range: Range<u64>) -> &'static [u8] {
+        &MSG[range.start as usize..range.end as usize]
+    }
+
+    /// Receive `range` of `MSG`
+    fn receive_msg(client: &mut StreamsState, range: Range<u64>) {
+        let data = msg(range.clone());
+        let frame = frame::Stream {
+            id: StreamId::new(Side::Server, Dir::Uni, 0),
+            offset: range.start,
+            fin: false,
+            data: Bytes::from_static(data),
+        };
+        let _ = client.received(frame, data.len()).unwrap();
+    }
+
+    #[test]
+    fn reset_at_delivers_reliable_data_after_reordering() {
+        const SPLIT: u64 = 3;
+        let mut client = make(Side::Client);
+        let id = StreamId::new(Side::Server, Dir::Uni, 0);
+        let initial_max = client.local_max_data;
+        let _ = client
+            .received_reset(reset_at_frame(ERROR, RELIABLE_SIZE))
+            .unwrap();
+        assert_eq!(client.data_recvd, FINAL_SIZE);
+        // Only the abandoned data is credited right away
+        assert_eq!(
+            client.local_max_data - initial_max,
+            FINAL_SIZE - RELIABLE_SIZE
+        );
+
+        let mut pending = Retransmits::default();
+        let mut recv = RecvStream {
+            id,
+            state: &mut client,
+            pending: &mut pending,
+        };
+        let mut chunks = recv.read(true).unwrap();
+        assert_eq!(chunks.next(16), Err(crate::ReadError::Blocked));
+        let _ = chunks.finalize();
+        assert_eq!(recv.received_reset(), Ok(None));
+
+        receive_msg(&mut client, SPLIT..RELIABLE_SIZE);
+        let mut recv = RecvStream {
+            id,
+            state: &mut client,
+            pending: &mut pending,
+        };
+        let mut chunks = recv.read(true).unwrap();
+        assert_eq!(chunks.next(16), Err(crate::ReadError::Blocked));
+        let _ = chunks.finalize();
+
+        receive_msg(&mut client, 0..SPLIT);
+        let mut recv = RecvStream {
+            id,
+            state: &mut client,
+            pending: &mut pending,
+        };
+        let mut chunks = recv.read(true).unwrap();
+        assert_eq!(chunks.next(16).unwrap().unwrap().bytes, msg(0..SPLIT));
+        assert_eq!(
+            chunks.next(16).unwrap().unwrap().bytes,
+            msg(SPLIT..RELIABLE_SIZE)
+        );
+        assert_eq!(chunks.next(16), Err(crate::ReadError::Reset(ERROR)));
+        let _ = chunks.finalize();
+
+        // Reading the reliable data credited the rest of the stream, and nothing more
+        assert_eq!(client.data_recvd, FINAL_SIZE);
+        assert_eq!(client.local_max_data - initial_max, FINAL_SIZE);
+    }
+
+    #[test]
+    fn reset_at_unordered_read_waits_for_reliable_data() {
+        const SPLIT: u64 = 3;
+        let mut client = make(Side::Client);
+        let id = StreamId::new(Side::Server, Dir::Uni, 0);
+        let _ = client
+            .received_reset(reset_at_frame(ERROR, RELIABLE_SIZE))
+            .unwrap();
+        receive_msg(&mut client, SPLIT..RELIABLE_SIZE);
+
+        let mut pending = Retransmits::default();
+        let mut recv = RecvStream {
+            id,
+            state: &mut client,
+            pending: &mut pending,
+        };
+        let mut chunks = recv.read(false).unwrap();
+        assert_eq!(
+            chunks.next(16).unwrap().unwrap().bytes,
+            msg(SPLIT..RELIABLE_SIZE)
+        );
+        assert_eq!(chunks.next(16), Err(crate::ReadError::Blocked));
+        let _ = chunks.finalize();
+
+        receive_msg(&mut client, 0..SPLIT);
+        let mut recv = RecvStream {
+            id,
+            state: &mut client,
+            pending: &mut pending,
+        };
+        let mut chunks = recv.read(false).unwrap();
+        assert_eq!(chunks.next(16).unwrap().unwrap().bytes, msg(0..SPLIT));
+        assert_eq!(chunks.next(16), Err(crate::ReadError::Reset(ERROR)));
+        let _ = chunks.finalize();
+    }
+
+    #[test]
+    fn reset_at_discards_data_past_reliable_size() {
+        for reset_first in [false, true] {
+            let mut client = make(Side::Client);
+            let id = StreamId::new(Side::Server, Dir::Uni, 0);
+            let reset = reset_at_frame(ERROR, RELIABLE_SIZE);
+            if reset_first {
+                let _ = client.received_reset(reset).unwrap();
+                receive_msg(&mut client, 0..FINAL_SIZE);
+            } else {
+                receive_msg(&mut client, 0..FINAL_SIZE);
+                let _ = client.received_reset(reset).unwrap();
+            }
+
+            let mut pending = Retransmits::default();
+            let mut recv = RecvStream {
+                id,
+                state: &mut client,
+                pending: &mut pending,
+            };
+            let mut chunks = recv.read(true).unwrap();
+            assert_eq!(
+                chunks.next(usize::MAX).unwrap().unwrap().bytes,
+                msg(0..RELIABLE_SIZE)
+            );
+            assert_eq!(chunks.next(usize::MAX), Err(crate::ReadError::Reset(ERROR)));
+            let _ = chunks.finalize();
+        }
+    }
+
+    #[test]
+    fn reset_at_validation() {
+        let mut client = make(Side::Client);
+        let _ = client
+            .received_reset(reset_at_frame(ERROR, RELIABLE_SIZE))
+            .unwrap();
+        assert_eq!(
+            client
+                .received_reset(reset_at_frame(OTHER_ERROR, RELIABLE_SIZE - 1))
+                .unwrap_err()
+                .code,
+            TransportErrorCode::STREAM_STATE_ERROR
+        );
+        assert_eq!(
+            client
+                .received_reset(frame::ResetStream {
+                    final_offset: VarInt(FINAL_SIZE - 1),
+                    ..reset_at_frame(ERROR, RELIABLE_SIZE - 1)
+                })
+                .unwrap_err()
+                .code,
+            TransportErrorCode::FINAL_SIZE_ERROR
+        );
+    }
+
+    #[test]
+    fn reset_error_code_change_after_all_data_was_abandoned() {
+        // A RESET_STREAM frame with the final size of `MSG`
+        let reset_frame = |error_code| frame::ResetStream {
+            reliable_size: None,
+            ..reset_at_frame(error_code, 0)
+        };
+        let error_code = |result: Result<ShouldTransmit, TransportError>| result.unwrap_err().code;
+
+        // RESET_STREAM_AT after RESET_STREAM
+        let mut client = make(Side::Client);
+        let _ = client.received_reset(reset_frame(ERROR)).unwrap();
+        assert_eq!(
+            error_code(client.received_reset(reset_at_frame(OTHER_ERROR, 0))),
+            TransportErrorCode::STREAM_STATE_ERROR
+        );
+
+        // RESET_STREAM after RESET_STREAM_AT with a reliable size of zero
+        let mut client = make(Side::Client);
+        let _ = client.received_reset(reset_at_frame(ERROR, 0)).unwrap();
+        assert_eq!(
+            error_code(client.received_reset(reset_frame(OTHER_ERROR))),
+            TransportErrorCode::STREAM_STATE_ERROR
+        );
+
+        // RESET_STREAM after a RESET_STREAM that followed RESET_STREAM_AT
+        let mut client = make(Side::Client);
+        let _ = client
+            .received_reset(reset_at_frame(ERROR, RELIABLE_SIZE))
+            .unwrap();
+        let _ = client.received_reset(reset_frame(ERROR)).unwrap();
+        assert_eq!(
+            error_code(client.received_reset(reset_frame(OTHER_ERROR))),
+            TransportErrorCode::STREAM_STATE_ERROR
+        );
+
+        // Repeated RESET_STREAM frames are not compared, as without the extension
+        let mut client = make(Side::Client);
+        let _ = client.received_reset(reset_frame(ERROR)).unwrap();
+        let _ = client.received_reset(reset_frame(OTHER_ERROR)).unwrap();
+        let id = StreamId::new(Side::Server, Dir::Uni, 0);
+        let mut pending = Retransmits::default();
+        let mut recv = RecvStream {
+            id,
+            state: &mut client,
+            pending: &mut pending,
+        };
+        assert_eq!(recv.received_reset(), Ok(Some(ERROR)));
+    }
+
+    #[test]
+    fn reset_at_smaller_reliable_size_unblocks_reader() {
+        const SPLIT: u64 = 3;
+        let mut client = make(Side::Client);
+        let id = StreamId::new(Side::Server, Dir::Uni, 0);
+        let _ = client
+            .received_reset(reset_at_frame(ERROR, RELIABLE_SIZE))
+            .unwrap();
+        receive_msg(&mut client, 0..SPLIT);
+        let mut pending = Retransmits::default();
+        let mut recv = RecvStream {
+            id,
+            state: &mut client,
+            pending: &mut pending,
+        };
+        let mut chunks = recv.read(true).unwrap();
+        assert_eq!(chunks.next(16).unwrap().unwrap().bytes, msg(0..SPLIT));
+        assert_eq!(chunks.next(16), Err(crate::ReadError::Blocked));
+        let _ = chunks.finalize();
+        while client.poll().is_some() {}
+
+        // A larger reliable size is ignored
+        let _ = client
+            .received_reset(reset_at_frame(ERROR, RELIABLE_SIZE + 1))
+            .unwrap();
+        assert!(client.poll().is_none());
+
+        let _ = client.received_reset(reset_at_frame(ERROR, SPLIT)).unwrap();
+        assert_eq!(client.poll(), Some(StreamEvent::Readable { id }));
+        let mut recv = RecvStream {
+            id,
+            state: &mut client,
+            pending: &mut pending,
+        };
+        let mut chunks = recv.read(true).unwrap();
+        assert_eq!(chunks.next(16), Err(crate::ReadError::Reset(ERROR)));
+        let _ = chunks.finalize();
+    }
+
+    #[test]
+    fn stop_after_reset_at_flow_control() {
+        let mut client = make(Side::Client);
+        let id = StreamId::new(Side::Server, Dir::Uni, 0);
+        let initial_max = client.local_max_data;
+        receive_msg(&mut client, 0..RELIABLE_SIZE - 1);
+        let _ = client
+            .received_reset(reset_at_frame(ERROR, RELIABLE_SIZE))
+            .unwrap();
+        assert_eq!(
+            client.local_max_data - initial_max,
+            FINAL_SIZE - RELIABLE_SIZE
+        );
+
+        let mut pending = Retransmits::default();
+        let mut recv = RecvStream {
+            id,
+            state: &mut client,
+            pending: &mut pending,
+        };
+        recv.stop(0u32.into()).unwrap();
+        assert_eq!(pending.stop_sending.len(), 1, "reliable data is pending");
+        // Stopping abandons the reliable data, which credits it exactly once
+        assert_eq!(client.local_max_data - initial_max, FINAL_SIZE);
+        assert!(!client.recv.contains_key(&id));
+    }
+
+    #[test]
+    fn reset_at_keeps_unread_reliable_data_in_receive_window() {
+        // The peer fills the whole connection window with data that stays deliverable
+        const WINDOW: u64 = FINAL_SIZE;
+        let mut client = StreamsState::new(
+            Side::Client,
+            128u32.into(),
+            128u32.into(),
+            1024 * 1024,
+            VarInt(WINDOW),
+            VarInt(WINDOW),
+        );
+        let id = StreamId::new(Side::Server, Dir::Uni, 0);
+        receive_msg(&mut client, 0..FINAL_SIZE);
+        let _ = client
+            .received_reset(reset_at_frame(ERROR, FINAL_SIZE))
+            .unwrap();
+        assert_eq!(
+            client.local_max_data, WINDOW,
+            "buffered data isn't credited"
+        );
+
+        // It can't make us buffer more on another stream
+        let other_stream_frame = || frame::Stream {
+            id: StreamId::new(Side::Server, Dir::Uni, 1),
+            offset: 0,
+            fin: false,
+            data: Bytes::from_static(b"x"),
+        };
+        assert_eq!(
+            client.received(other_stream_frame(), 1).unwrap_err().code,
+            TransportErrorCode::FLOW_CONTROL_ERROR
+        );
+
+        // Reading the data releases the window
+        let mut pending = Retransmits::default();
+        let mut recv = RecvStream {
+            id,
+            state: &mut client,
+            pending: &mut pending,
+        };
+        let mut chunks = recv.read(true).unwrap();
+        assert_eq!(chunks.next(usize::MAX).unwrap().unwrap().bytes, MSG);
+        assert_eq!(chunks.next(usize::MAX), Err(crate::ReadError::Reset(ERROR)));
+        let _ = chunks.finalize();
+        assert_eq!(client.local_max_data, WINDOW + FINAL_SIZE);
+        let _ = client.received(other_stream_frame(), 1).unwrap();
+    }
+
+    #[test]
+    fn reset_at_repeated_with_full_receive_window() {
+        // A reset whose reliable data is yet to arrive leaves no room in the connection window
+        const WINDOW: u64 = FINAL_SIZE;
+        let mut client = StreamsState::new(
+            Side::Client,
+            128u32.into(),
+            128u32.into(),
+            1024 * 1024,
+            VarInt(WINDOW),
+            VarInt(WINDOW),
+        );
+        let _ = client
+            .received_reset(reset_at_frame(ERROR, FINAL_SIZE))
+            .unwrap();
+        assert_eq!(client.data_recvd, client.local_max_data);
+
+        // Neither its retransmission nor a smaller reliable size uses the window again
+        let _ = client
+            .received_reset(reset_at_frame(ERROR, FINAL_SIZE))
+            .unwrap();
+        let _ = client
+            .received_reset(reset_at_frame(ERROR, RELIABLE_SIZE))
+            .unwrap();
+        assert_eq!(client.local_max_data, WINDOW + FINAL_SIZE - RELIABLE_SIZE);
+        // Nor does the data itself
+        receive_msg(&mut client, 0..FINAL_SIZE);
+        assert_eq!(client.data_recvd, FINAL_SIZE);
+    }
+
+    #[test]
+    fn reset_at_smaller_reliable_size_credits_abandoned_data() {
+        const READ: u64 = 3;
+        let mut client = make(Side::Client);
+        let id = StreamId::new(Side::Server, Dir::Uni, 0);
+        let initial_max = client.local_max_data;
+        receive_msg(&mut client, 0..FINAL_SIZE);
+        let mut pending = Retransmits::default();
+        let mut recv = RecvStream {
+            id,
+            state: &mut client,
+            pending: &mut pending,
+        };
+        let mut chunks = recv.read(true).unwrap();
+        assert_eq!(
+            chunks.next(READ as usize).unwrap().unwrap().bytes,
+            msg(0..READ)
+        );
+        let _ = chunks.finalize();
+        assert_eq!(client.local_max_data - initial_max, READ);
+
+        // Unread data before the reliable size stays in the window
+        let _ = client
+            .received_reset(reset_at_frame(ERROR, RELIABLE_SIZE))
+            .unwrap();
+        assert_eq!(
+            client.local_max_data - initial_max,
+            FINAL_SIZE - (RELIABLE_SIZE - READ)
+        );
+        // A small step only stops data from being delivered: it stays buffered, and in the window
+        let _ = client
+            .received_reset(reset_at_frame(ERROR, RELIABLE_SIZE - 1))
+            .unwrap();
+        assert_eq!(
+            client.local_max_data - initial_max,
+            FINAL_SIZE - (RELIABLE_SIZE - READ)
+        );
+        // Halving the reliable size discards it. Data that was read already isn't credited again.
+        let _ = client.received_reset(reset_at_frame(ERROR, 1)).unwrap();
+        assert_eq!(client.local_max_data - initial_max, FINAL_SIZE);
+
+        let mut recv = RecvStream {
+            id,
+            state: &mut client,
+            pending: &mut pending,
+        };
+        let mut chunks = recv.read(true).unwrap();
+        assert_eq!(chunks.next(16), Err(crate::ReadError::Reset(ERROR)));
+        let _ = chunks.finalize();
+        assert_eq!(client.local_max_data - initial_max, FINAL_SIZE);
+    }
+
+    /// Data that a small step of the reliable size stops from being delivered is credited once
+    /// the application is done with the stream, whichever way it learns of the reset
+    #[test]
+    fn reset_at_undelivered_data_is_credited_with_the_stream() {
+        #[derive(Debug, Clone, Copy)]
+        enum Done {
+            Read,
+            ReceivedReset,
+            Stop,
+        }
+        for done in [Done::Read, Done::ReceivedReset, Done::Stop] {
+            let mut client = make(Side::Client);
+            let id = StreamId::new(Side::Server, Dir::Uni, 0);
+            let initial_max = client.local_max_data;
+            receive_msg(&mut client, 0..FINAL_SIZE);
+            let _ = client
+                .received_reset(reset_at_frame(ERROR, RELIABLE_SIZE))
+                .unwrap();
+            let _ = client
+                .received_reset(reset_at_frame(ERROR, RELIABLE_SIZE - 1))
+                .unwrap();
+            assert_eq!(
+                client.local_max_data - initial_max,
+                FINAL_SIZE - RELIABLE_SIZE,
+                "{done:?}"
+            );
+
+            let mut pending = Retransmits::default();
+            let mut recv = RecvStream {
+                id,
+                state: &mut client,
+                pending: &mut pending,
+            };
+            match done {
+                Done::Read | Done::ReceivedReset => {
+                    // The byte past the new reliable size is not delivered
+                    let mut chunks = recv.read(true).unwrap();
+                    assert_eq!(
+                        chunks.next(16).unwrap().unwrap().bytes,
+                        msg(0..RELIABLE_SIZE - 1)
+                    );
+                    if let Done::Read = done {
+                        assert_eq!(chunks.next(16), Err(crate::ReadError::Reset(ERROR)));
+                    }
+                    let _ = chunks.finalize();
+                    if let Done::ReceivedReset = done {
+                        assert_eq!(client.local_max_data - initial_max, FINAL_SIZE - 1);
+                        let mut recv = RecvStream {
+                            id,
+                            state: &mut client,
+                            pending: &mut pending,
+                        };
+                        assert_eq!(recv.received_reset(), Ok(Some(ERROR)));
+                    }
+                }
+                Done::Stop => recv.stop(0u32.into()).unwrap(),
+            }
+            assert_eq!(client.local_max_data - initial_max, FINAL_SIZE, "{done:?}");
+            assert!(!client.recv.contains_key(&id), "{done:?}");
+        }
+    }
+
+    /// A peer can't make the receiver go through the buffered data for every frame it sends
+    #[test]
+    fn reset_at_work_is_bounded() {
+        const SIZE: u64 = 2048;
+        let id = StreamId::new(Side::Server, Dir::Uni, 0);
+        let passes = |client: &StreamsState| {
+            let recv = client.recv[&id].as_ref().unwrap().as_open_recv().unwrap();
+            recv.assembler.passes()
+        };
+        let reset_at = |reliable_size: u64| frame::ResetStream {
+            id,
+            error_code: ERROR,
+            final_offset: VarInt(SIZE),
+            reliable_size: Some(VarInt(reliable_size)),
+        };
+        for ordered in [true, false] {
+            let mut client = make(Side::Client);
+            // Many small frames with gaps between them
+            for offset in (0..SIZE).step_by(2) {
+                let frame = frame::Stream {
+                    id,
+                    offset,
+                    fin: false,
+                    data: Bytes::from_static(b"x"),
+                };
+                let _ = client.received(frame, 1).unwrap();
+            }
+            if !ordered {
+                // Reading out of order keeps track of every range that was received
+                let mut pending = Retransmits::default();
+                let mut recv = RecvStream {
+                    id,
+                    state: &mut client,
+                    pending: &mut pending,
+                };
+                let mut chunks = recv.read(false).unwrap();
+                assert!(chunks.next(1).unwrap().is_some());
+                let _ = chunks.finalize();
+            }
+
+            let _ = client.received_reset(reset_at(SIZE)).unwrap();
+            let after_reset = passes(&client);
+            // Redundant frames, whether they repeat the reliable size or exceed it, and steps
+            // that keep more than half of the data don't go through it
+            for size in (SIZE / 2 + 1..=SIZE).rev() {
+                let _ = client.received_reset(reset_at(size)).unwrap();
+                let _ = client.received_reset(reset_at(size)).unwrap();
+                let _ = client.received_reset(reset_at(SIZE)).unwrap();
+            }
+            assert_eq!(passes(&client), after_reset, "ordered {ordered}");
+            // Shrinking the reliable size all the way, a byte at a time, discards data once per
+            // halving. Each time takes up to three passes.
+            for size in (0..=SIZE / 2).rev() {
+                let _ = client.received_reset(reset_at(size)).unwrap();
+            }
+            let halvings = SIZE.ilog2() as usize + 1;
+            assert!(
+                passes(&client) - after_reset <= 3 * halvings,
+                "ordered {ordered}: {} passes",
+                passes(&client) - after_reset
+            );
+
+            // All of the stream is credited in the end
+            let initial_max = make(Side::Client).local_max_data;
+            let mut pending = Retransmits::default();
+            let mut recv = RecvStream {
+                id,
+                state: &mut client,
+                pending: &mut pending,
+            };
+            let mut chunks = recv.read(ordered).unwrap();
+            assert_eq!(chunks.next(16), Err(crate::ReadError::Reset(ERROR)));
+            let _ = chunks.finalize();
+            assert_eq!(
+                client.local_max_data - initial_max,
+                SIZE,
+                "ordered {ordered}"
+            );
+        }
+    }
+
+    #[test]
+    fn reset_at_unordered_read_flow_control() {
+        let mut client = make(Side::Client);
+        let id = StreamId::new(Side::Server, Dir::Uni, 0);
+        let initial_max = client.local_max_data;
+        // Unordered reads consume data on both sides of the eventual reliable size
+        receive_msg(&mut client, 1..3);
+        receive_msg(&mut client, 8..FINAL_SIZE);
+        let mut pending = Retransmits::default();
+        let mut recv = RecvStream {
+            id,
+            state: &mut client,
+            pending: &mut pending,
+        };
+        let mut chunks = recv.read(false).unwrap();
+        assert_eq!(chunks.next(16).unwrap().unwrap().bytes, msg(1..3));
+        assert_eq!(chunks.next(16).unwrap().unwrap().bytes, msg(8..FINAL_SIZE));
+        let _ = chunks.finalize();
+        let read = 2 + (FINAL_SIZE - 8);
+        assert_eq!(client.local_max_data - initial_max, read);
+
+        // Of the data before the reliable size, bytes 0 and 3..5 are yet to be read
+        let _ = client
+            .received_reset(reset_at_frame(ERROR, RELIABLE_SIZE))
+            .unwrap();
+        assert_eq!(client.local_max_data - initial_max, FINAL_SIZE - 3);
+
+        receive_msg(&mut client, 0..1);
+        receive_msg(&mut client, 3..FINAL_SIZE);
+        let mut recv = RecvStream {
+            id,
+            state: &mut client,
+            pending: &mut pending,
+        };
+        let mut chunks = recv.read(false).unwrap();
+        assert_eq!(chunks.next(16).unwrap().unwrap().bytes, msg(0..1));
+        assert_eq!(
+            chunks.next(16).unwrap().unwrap().bytes,
+            msg(3..RELIABLE_SIZE)
+        );
+        assert_eq!(chunks.next(16), Err(crate::ReadError::Reset(ERROR)));
+        let _ = chunks.finalize();
+        assert_eq!(client.local_max_data - initial_max, FINAL_SIZE);
+    }
+
+    /// Random interleavings of stream frames, resets, reads and stops on one stream, checked
+    /// against a model of what the application may read and of what the receive window covers
+    #[test]
+    fn reset_at_random_receive_model() {
+        use rand::{RngExt, SeedableRng, rngs::StdRng};
+
+        const LEN: usize = 48;
+        let stream = (0..LEN as u8).collect::<Vec<_>>();
+        let id = StreamId::new(Side::Server, Dir::Uni, 0);
+        let mut rng = StdRng::seed_from_u64(0xb2);
+        for round in 0..6_000 {
+            let mut client = match rng.random_ratio(1, 2) {
+                true => make(Side::Client),
+                // No room in the windows beyond the stream itself
+                false => StreamsState::new(
+                    Side::Client,
+                    128u32.into(),
+                    128u32.into(),
+                    1024 * 1024,
+                    VarInt(LEN as u64),
+                    VarInt(LEN as u64),
+                ),
+            };
+            let initial_max = client.local_max_data;
+            let mut pending = Retransmits::default();
+            let ordered = rng.random_ratio(1, 2);
+            // What the application can read now, and what it has read
+            let mut buffered = [false; LEN];
+            let mut read = [false; LEN];
+            // Highest offset the peer sent data up to, and the final size once it is known
+            let mut received = 0;
+            let mut final_size = None::<usize>;
+            // Whether the stream was finished, as opposed to reset
+            let mut finished = false;
+            // Smallest reliable size the peer announced, zero for RESET_STREAM
+            let mut reliable = None::<usize>;
+            let mut stopped = false;
+            // Whether a frame for the stream arrived, which sets up its state
+            let mut opened = false;
+            // Whether the stream's state was disposed of
+            let mut done = false;
+
+            for step in 0..48 {
+                let context = format!("round {round}, step {step}, ordered {ordered}");
+                match rng.random_range(0..12) {
+                    0..=5 => {
+                        // Half of the frames carry on from where an ordered reader is waiting
+                        let start = match rng.random_ratio(1, 2) {
+                            true => (0..LEN).find(|&i| !read[i] && !buffered[i]).unwrap_or(0),
+                            false => rng.random_range(0..LEN),
+                        };
+                        let end = rng.random_range(start..=LEN.min(start + 12));
+                        let fin = rng.random_ratio(1, 6);
+                        let frame = frame::Stream {
+                            id,
+                            offset: start as u64,
+                            fin,
+                            data: Bytes::copy_from_slice(&stream[start..end]),
+                        };
+                        let result = client.received(frame, end - start);
+                        // Once the peer has abandoned all of the stream, frames are not looked at
+                        let ignored = reliable == Some(0);
+                        let legal = match final_size {
+                            Some(final_size) => end <= final_size && (!fin || end == final_size),
+                            None => !fin || end >= received,
+                        };
+                        if !ignored && !legal {
+                            assert_eq!(
+                                result.unwrap_err().code,
+                                TransportErrorCode::FINAL_SIZE_ERROR,
+                                "{context}"
+                            );
+                            // The connection would be closed
+                            break;
+                        }
+                        let _ = result.expect(&context);
+                        opened = true;
+                        if !ignored {
+                            received = received.max(end);
+                            if fin {
+                                final_size = Some(end);
+                                finished |= reliable.is_none();
+                            }
+                            if stopped {
+                                // A stopped stream is closed by the final frame
+                                done = fin;
+                            } else {
+                                // Nothing at or past the reliable size is kept
+                                for i in start..end.min(reliable.unwrap_or(LEN)) {
+                                    buffered[i] = !read[i];
+                                }
+                            }
+                        }
+                    }
+                    6 | 7 => {
+                        // The final size of the reset agrees with what the peer said so far,
+                        // except once in a while
+                        let consistent = final_size.unwrap_or_else(|| LEN.max(received));
+                        let final_offset = match rng.random_ratio(1, 8) {
+                            true => rng.random_range(0..=LEN),
+                            false => consistent,
+                        };
+                        let size = match (rng.random_range(0..5), reliable) {
+                            (0, _) => None,
+                            // A small step down from the reliable size so far
+                            (1 | 2, Some(reliable)) => {
+                                let step = rng.random_range(0..4);
+                                Some(reliable.saturating_sub(step).min(final_offset))
+                            }
+                            _ => Some(rng.random_range(0..=final_offset)),
+                        };
+                        let frame = frame::ResetStream {
+                            id,
+                            error_code: ERROR,
+                            final_offset: VarInt(final_offset as u64),
+                            reliable_size: size.map(|x| VarInt(x as u64)),
+                        };
+                        let result = client.received_reset(frame);
+                        let legal = match final_size {
+                            Some(final_size) => final_offset == final_size,
+                            None => final_offset >= received,
+                        };
+                        if !legal {
+                            assert_eq!(
+                                result.unwrap_err().code,
+                                TransportErrorCode::FINAL_SIZE_ERROR,
+                                "{context}"
+                            );
+                            break;
+                        }
+                        let _ = result.expect(&context);
+                        opened = true;
+                        final_size = Some(final_offset);
+                        let size = size.unwrap_or(0);
+                        let limit = reliable.map_or(size, |x| x.min(size));
+                        reliable = Some(limit);
+                        buffered[limit..].fill(false);
+                        // A stopped stream is closed by the reset
+                        done = stopped;
+                    }
+                    8..=10 if opened && !stopped => {
+                        let mut recv = RecvStream {
+                            id,
+                            state: &mut client,
+                            pending: &mut pending,
+                        };
+                        let mut chunks = recv.read(ordered).expect(&context);
+                        let max = rng.random_range(1..=12);
+                        loop {
+                            // Offset of the next byte an ordered read yields
+                            let position = read.iter().position(|x| !x).unwrap_or(LEN);
+                            // Whether the application has read up to where the stream ends
+                            let at_end = match reliable {
+                                Some(reliable) => position >= reliable,
+                                None => finished && Some(position) == final_size,
+                            };
+                            match chunks.next(max) {
+                                Ok(Some(chunk)) => {
+                                    let start = chunk.offset as usize;
+                                    let end = start + chunk.bytes.len();
+                                    assert_eq!(chunk.bytes, stream[start..end], "{context}");
+                                    assert!(!ordered || start == position, "{context}");
+                                    for i in start..end {
+                                        assert!(buffered[i], "{context}: byte {i} can't be read");
+                                        buffered[i] = false;
+                                        read[i] = true;
+                                    }
+                                }
+                                Ok(None) => {
+                                    assert!(at_end && reliable.is_none(), "{context}");
+                                    done = true;
+                                    break;
+                                }
+                                Err(crate::ReadError::Blocked) => {
+                                    match ordered {
+                                        true => assert!(
+                                            position == LEN || !buffered[position],
+                                            "{context}"
+                                        ),
+                                        false => assert!(!buffered.contains(&true), "{context}"),
+                                    }
+                                    // The end of the stream is reported as soon as it is reached
+                                    assert!(!at_end, "{context}");
+                                    break;
+                                }
+                                Err(crate::ReadError::Reset(error_code)) => {
+                                    assert_eq!(error_code, ERROR, "{context}");
+                                    assert!(at_end && reliable.is_some(), "{context}");
+                                    done = true;
+                                    break;
+                                }
+                            }
+                        }
+                        let _ = chunks.finalize();
+                    }
+                    11 if opened && !stopped => {
+                        RecvStream {
+                            id,
+                            state: &mut client,
+                            pending: &mut pending,
+                        }
+                        .stop(0u32.into())
+                        .expect(&context);
+                        stopped = true;
+                        buffered.fill(false);
+                        // Nothing more is expected once the final size is known
+                        done = final_size.is_some();
+                    }
+                    _ => {}
+                }
+
+                // The receive window covers at least what is buffered for the application
+                let credited = client.local_max_data - initial_max;
+                let unread = buffered.iter().filter(|&&x| x).count() as u64;
+                assert!(credited <= client.data_recvd, "{context}");
+                assert!(
+                    client.data_recvd - credited >= unread,
+                    "{context}: {unread} bytes unread, {} in the receive window",
+                    client.data_recvd - credited
+                );
+                // It also covers data that stays buffered, whether it is delivered or not
+                let recv = client.recv.get(&id).and_then(|x| x.as_ref());
+                if let Some(recv) = recv.and_then(|x| x.as_open_recv()) {
+                    assert!(
+                        client.data_recvd - credited >= recv.assembler.unread_buffered(),
+                        "{context}: {} bytes buffered, {} in the receive window",
+                        recv.assembler.unread_buffered(),
+                        client.data_recvd - credited
+                    );
+                }
+                // The peer has used the window up to the highest offset it sent data for, or up
+                // to the final size once that is known
+                let used = final_size.unwrap_or(received) as u64;
+                assert_eq!(client.data_recvd, used, "{context}");
+                if done {
+                    // All of the stream was credited, exactly once
+                    assert_eq!(credited, used, "{context}");
+                    assert!(!client.recv.contains_key(&id), "{context}");
+                    break;
+                }
+            }
+        }
+    }
+
     #[test]
     fn stop_after_reset_flow_control() {
         let mut client = make(Side::Client);
@@ -1956,6 +2848,7 @@ mod tests {
                 id,
                 error_code: 0u32.into(),
                 final_offset: 48u32.into(),
+                reliable_size: None,
             })
             .unwrap();
         assert_eq!(client.local_max_data - initial_max, 48);
@@ -2171,6 +3064,7 @@ mod tests {
                 id: StreamId::new(Side::Server, Dir::Uni, 126),
                 error_code: 0u32.into(),
                 final_offset: 0u32.into(),
+                reliable_size: None,
             }),
             Ok(ShouldTransmit(false))
         );

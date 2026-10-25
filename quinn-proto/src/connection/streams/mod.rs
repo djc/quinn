@@ -175,6 +175,9 @@ impl RecvStream<'_> {
         let Some(code) = s.reset_code() else {
             return Ok(None);
         };
+        // Data that a smaller reliable size stopped from being delivered is credited with the
+        // stream
+        let unread = s.unread_before_truncation();
 
         // Clean up state after application observes the reset, since there's no reason for the
         // application to attempt to read or stop the stream once it knows it's reset
@@ -182,6 +185,9 @@ impl RecvStream<'_> {
         self.state
             .stream_recv_freed(self.id, recv.expect("must have recv on reset"));
         self.state.queue_max_stream_id(self.pending);
+        if self.state.add_read_credits(unread).should_transmit() {
+            self.pending.max_data = true;
+        }
 
         Ok(Some(code))
     }
