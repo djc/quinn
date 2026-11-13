@@ -103,7 +103,13 @@ pub struct RecvStream<'a> {
     pub(super) pending: &'a mut Retransmits,
 }
 
-impl RecvStream<'_> {
+#[allow(clippy::needless_lifetimes)] // Needed for cfg(fuzzing)
+impl<'a> RecvStream<'a> {
+    #[cfg(fuzzing)]
+    pub fn new(id: StreamId, state: &'a mut StreamsState, pending: &'a mut Retransmits) -> Self {
+        Self { id, state, pending }
+    }
+
     /// Read from the given recv stream
     ///
     /// `max_length` limits the maximum size of the returned `Bytes` value; passing `usize::MAX`

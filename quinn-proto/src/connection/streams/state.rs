@@ -213,6 +213,41 @@ impl StreamsState {
         }
     }
 
+    /// Act as if the peer had sent transport parameters that allow us `streams` streams in each
+    /// direction and `data` bytes on the connection and on every stream
+    #[cfg(fuzzing)]
+    pub fn set_peer_limits(&mut self, streams: u16, data: u16, reset_stream_at: bool) {
+        self.set_params(&TransportParameters {
+            initial_max_streams_bidi: streams.into(),
+            initial_max_streams_uni: streams.into(),
+            initial_max_data: data.into(),
+            initial_max_stream_data_bidi_local: data.into(),
+            initial_max_stream_data_bidi_remote: data.into(),
+            initial_max_stream_data_uni: data.into(),
+            reset_stream_at,
+            ..TransportParameters::default()
+        });
+    }
+
+    /// Process an incoming STREAM frame carrying `data`
+    #[cfg(fuzzing)]
+    pub fn received_stream(
+        &mut self,
+        id: StreamId,
+        offset: u64,
+        fin: bool,
+        data: bytes::Bytes,
+    ) -> Result<ShouldTransmit, TransportError> {
+        let payload_len = data.len();
+        let frame = frame::Stream {
+            id,
+            offset,
+            fin,
+            data,
+        };
+        self.received(frame, payload_len)
+    }
+
     /// Ensure we have space for at least a full flow control window of remotely-initiated streams
     /// to be open, and notify the peer if the window has moved
     fn ensure_remote_streams(&mut self, dir: Dir) {
