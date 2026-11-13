@@ -3234,6 +3234,366 @@ mod tests {
         }
     }
 
+    /// The error code of a frame the receiver must reject
+    fn error_code(result: Result<ShouldTransmit, TransportError>) -> TransportErrorCode {
+        result.unwrap_err().code
+    }
+
+    #[test]
+    fn reset_at_final_size_violations() {
+        let id = StreamId::new(Side::Server, Dir::Uni, 0);
+        let stream_frame = |range: Range<u64>, fin| frame::Stream {
+            id,
+            offset: range.start,
+            fin,
+            data: Bytes::from_static(msg(range)),
+        };
+
+        // A final size below data that was received
+        let mut client = make(Side::Client);
+        receive_msg(&mut client, 0..FINAL_SIZE);
+        assert_eq!(
+            error_code(client.received_reset(frame::ResetStream {
+                final_offset: VarInt(FINAL_SIZE - 1),
+                ..reset_at_frame(ERROR, RELIABLE_SIZE)
+            })),
+            TransportErrorCode::FINAL_SIZE_ERROR
+        );
+
+        // A final size other than that of the frame which finished the stream
+        let mut client = make(Side::Client);
+        let _ = client
+            .received(stream_frame(0..FINAL_SIZE - 1, true), MSG.len())
+            .unwrap();
+        assert_eq!(
+            error_code(client.received_reset(reset_at_frame(ERROR, RELIABLE_SIZE))),
+            TransportErrorCode::FINAL_SIZE_ERROR
+        );
+
+        // Data past the final size, while the receiver still accepts data
+        let mut client = make(Side::Client);
+        let _ = client
+            .received_reset(frame::ResetStream {
+                final_offset: VarInt(FINAL_SIZE - 1),
+                ..reset_at_frame(ERROR, RELIABLE_SIZE)
+            })
+            .unwrap();
+        assert_eq!(
+            error_code(client.received(stream_frame(0..FINAL_SIZE, false), MSG.len())),
+            TransportErrorCode::FINAL_SIZE_ERROR
+        );
+
+        // The stream finished at another offset after all
+        let mut client = make(Side::Client);
+        let _ = client
+            .received_reset(reset_at_frame(ERROR, RELIABLE_SIZE))
+            .unwrap();
+        assert_eq!(
+            error_code(client.received(stream_frame(0..RELIABLE_SIZE, true), MSG.len())),
+            TransportErrorCode::FINAL_SIZE_ERROR
+        );
+
+        // Finishing at the final size is consistent, and the stream stays reset
+        let mut client = make(Side::Client);
+        let _ = client
+            .received_reset(reset_at_frame(ERROR, RELIABLE_SIZE))
+            .unwrap();
+        let _ = client
+            .received(stream_frame(0..FINAL_SIZE, true), MSG.len())
+            .unwrap();
+        let mut pending = Retransmits::default();
+        let mut recv = RecvStream {
+            id,
+            state: &mut client,
+            pending: &mut pending,
+        };
+        let mut chunks = recv.read(true).unwrap();
+        assert_eq!(
+            chunks.next(usize::MAX).unwrap().unwrap().bytes,
+            msg(0..RELIABLE_SIZE)
+        );
+        assert_eq!(chunks.next(usize::MAX), Err(RESET));
+        let _ = chunks.finalize();
+    }
+
+    #[test]
+    fn reset_at_flow_control_violations() {
+        let with_windows = |connection: u64, stream: u64| {
+            StreamsState::new(
+                Side::Client,
+                128u32.into(),
+                128u32.into(),
+                1024 * 1024,
+                VarInt(connection),
+                VarInt(stream),
+            )
+        };
+        // The final size is subject to flow control, however little of the stream is reliable
+        let mut client = with_windows(1024, FINAL_SIZE - 1);
+        assert_eq!(
+            error_code(client.received_reset(reset_at_frame(ERROR, 0))),
+            TransportErrorCode::FLOW_CONTROL_ERROR
+        );
+        let mut client = with_windows(FINAL_SIZE - 1, 1024);
+        assert_eq!(
+            error_code(client.received_reset(reset_at_frame(ERROR, 0))),
+            TransportErrorCode::FLOW_CONTROL_ERROR
+        );
+        let mut client = with_windows(FINAL_SIZE, FINAL_SIZE);
+        let _ = client.received_reset(reset_at_frame(ERROR, 0)).unwrap();
+    }
+
+    #[test]
+    fn reset_at_stream_violations() {
+        // A stream that only we send on
+        let mut server = make(Side::Server);
+        assert_eq!(
+            error_code(server.received_reset(reset_at_frame(ERROR, RELIABLE_SIZE))),
+            TransportErrorCode::STREAM_STATE_ERROR
+        );
+        // A bidirectional stream of ours that we haven't opened
+        let mut client = make(Side::Client);
+        assert_eq!(
+            error_code(client.received_reset(frame::ResetStream {
+                id: StreamId::new(Side::Client, Dir::Bi, 0),
+                ..reset_at_frame(ERROR, RELIABLE_SIZE)
+            })),
+            TransportErrorCode::STREAM_STATE_ERROR
+        );
+        // A stream past the limit
+        assert_eq!(
+            error_code(client.received_reset(frame::ResetStream {
+                id: StreamId::new(Side::Server, Dir::Uni, 128),
+                ..reset_at_frame(ERROR, RELIABLE_SIZE)
+            })),
+            TransportErrorCode::STREAM_LIMIT_ERROR
+        );
+        // A reliable size past the final size, should frame decoding ever let it through
+        assert_eq!(
+            error_code(client.received_reset(frame::ResetStream {
+                final_offset: VarInt(RELIABLE_SIZE - 1),
+                ..reset_at_frame(ERROR, RELIABLE_SIZE)
+            })),
+            TransportErrorCode::FRAME_ENCODING_ERROR
+        );
+    }
+
+    #[test]
+    fn reset_at_opens_streams() {
+        // The frame may be the first that the receiver sees of a stream, and of those before it
+        let mut client = make(Side::Client);
+        let _ = client
+            .received_reset(frame::ResetStream {
+                id: StreamId::new(Side::Server, Dir::Uni, 2),
+                ..reset_at_frame(ERROR, RELIABLE_SIZE)
+            })
+            .unwrap();
+        assert_eq!(client.poll(), Some(StreamEvent::Opened { dir: Dir::Uni }));
+        let state = ConnState::Established;
+        let mut streams = Streams {
+            state: &mut client,
+            conn_state: &state,
+        };
+        for index in 0..3 {
+            assert_eq!(
+                streams.accept(Dir::Uni),
+                Some(StreamId::new(Side::Server, Dir::Uni, index))
+            );
+        }
+        assert_eq!(streams.accept(Dir::Uni), None);
+    }
+
+    /// Random interleavings of writes, resets, transmissions, acknowledgements and losses on one
+    /// stream, checked against a model of what may be sent and of when the stream is done
+    #[test]
+    fn reset_at_random_send_model() {
+        use rand::{RngExt, SeedableRng, rngs::StdRng};
+
+        const LIMIT: usize = 4096;
+        let state = ConnState::Established;
+        let mut rng = StdRng::seed_from_u64(0x5e_b2);
+        for round in 0..4_000 {
+            let mut server = make(Side::Server);
+            server.set_params(&TransportParameters {
+                initial_max_streams_uni: 1u32.into(),
+                initial_max_data: (LIMIT as u32).into(),
+                initial_max_stream_data_uni: (LIMIT as u32).into(),
+                reset_stream_at: true,
+                ..TransportParameters::default()
+            });
+            let mut pending = Retransmits::default();
+            let id = Streams {
+                state: &mut server,
+                conn_state: &state,
+            }
+            .open(Dir::Uni)
+            .unwrap();
+
+            // What the application did
+            let mut written = 0u64;
+            let mut finished = false;
+            // Whether `reset()` was called before any `reset_at()`
+            let mut plain_reset = false;
+            // Reliable size of the latest `reset_at()`, zero if `reset()` followed it
+            let mut reliable = None::<u64>;
+            // What the peer acknowledged
+            let mut acked = [false; LIMIT];
+            let mut fin_acked = false;
+            let mut reset_acked = false;
+            // Frames in flight
+            let mut stream_frames = Vec::<frame::StreamMeta>::new();
+            let mut reset_frames = Vec::<Option<u64>>::new();
+
+            for step in 0..64 {
+                let context = format!("round {round}, step {step}");
+                let is_reset = plain_reset || reliable.is_some();
+                let mut stream = send_stream(&mut server, &mut pending, &state, id);
+                match rng.random_range(0..12) {
+                    0..=2 => {
+                        let data = vec![0; rng.random_range(1..=24)];
+                        match stream.write(&data) {
+                            Ok(n) => {
+                                assert!(!is_reset && !finished, "{context}");
+                                assert_eq!(n, data.len(), "{context}");
+                                written += n as u64;
+                            }
+                            Err(e) => {
+                                assert_eq!(e, WriteError::ClosedStream, "{context}");
+                                assert!(is_reset || finished, "{context}");
+                            }
+                        }
+                    }
+                    3 => {
+                        assert_eq!(stream.finish().is_ok(), !is_reset && !finished, "{context}");
+                        finished |= !is_reset;
+                    }
+                    4 | 5 => {
+                        let size = rng.random_range(0..=written + 1);
+                        let expected = match reliable {
+                            _ if plain_reset => Err(ResetAtError::ClosedStream),
+                            Some(old) if size > old => Err(ResetAtError::ReliableSizeTooLarge),
+                            None if size > written => Err(ResetAtError::ReliableSizeTooLarge),
+                            _ => Ok(()),
+                        };
+                        assert_eq!(stream.reset_at(ERROR, size), expected, "{context}");
+                        if expected.is_ok() && reliable != Some(size) {
+                            reliable = Some(size);
+                            reset_acked = false;
+                        }
+                    }
+                    6 => {
+                        let expected = !plain_reset && reliable != Some(0);
+                        assert_eq!(stream.reset(ERROR).is_ok(), expected, "{context}");
+                        if expected {
+                            match reliable {
+                                // The reliable size drops to zero
+                                Some(_) => reliable = Some(0),
+                                None => plain_reset = true,
+                            }
+                            reset_acked = false;
+                        }
+                    }
+                    7 | 8 => {
+                        // Transmit
+                        let mut buf = Vec::new();
+                        server.write_control_frames(
+                            &mut buf,
+                            &mut pending,
+                            &mut ThinRetransmits::default(),
+                            &mut FrameStats::default(),
+                            1200,
+                        );
+                        if !buf.is_empty() {
+                            for frame in frame::Iter::new(Bytes::from(buf)).unwrap() {
+                                let frame = match frame.unwrap() {
+                                    frame::Frame::ResetStream(frame) => frame,
+                                    frame => panic!("{context}: unexpected {frame:?}"),
+                                };
+                                assert!(is_reset, "{context}");
+                                assert_eq!(frame.error_code, ERROR, "{context}");
+                                assert_eq!(frame.final_offset, VarInt(written), "{context}");
+                                // The frame carries the current reliable size, never a stale one
+                                assert_eq!(
+                                    frame.reliable_size.map(u64::from),
+                                    reliable,
+                                    "{context}"
+                                );
+                                reset_frames.push(reliable);
+                            }
+                        }
+                        let max_size = rng.random_range(64..256);
+                        for meta in server.write_stream_frames(&mut Vec::new(), max_size, false) {
+                            // Nothing at or past the reliable size is sent, not even a FIN
+                            assert!(!plain_reset, "{context}");
+                            assert!(
+                                meta.offsets.end <= reliable.unwrap_or(written),
+                                "{context}: sent {:?}",
+                                meta.offsets
+                            );
+                            assert!(!meta.fin || (finished && reliable.is_none()), "{context}");
+                            stream_frames.push(meta);
+                        }
+                    }
+                    9 | 10 => {
+                        // Acknowledge something
+                        if !stream_frames.is_empty() && rng.random_ratio(2, 3) {
+                            let index = rng.random_range(0..stream_frames.len());
+                            let meta = stream_frames.swap_remove(index);
+                            acked[meta.offsets.start as usize..meta.offsets.end as usize]
+                                .fill(true);
+                            fin_acked |= meta.fin;
+                            server.received_ack_of(meta);
+                        } else if !reset_frames.is_empty() {
+                            let index = rng.random_range(0..reset_frames.len());
+                            let frame = reset_frames.swap_remove(index);
+                            // Only a frame with the current reliable size counts
+                            reset_acked |= frame == reliable;
+                            server.reset_acked(id, frame);
+                        }
+                    }
+                    _ => {
+                        // Lose something
+                        if !stream_frames.is_empty() && rng.random_ratio(2, 3) {
+                            let index = rng.random_range(0..stream_frames.len());
+                            server.retransmit(stream_frames.swap_remove(index));
+                        } else if !reset_frames.is_empty() {
+                            let index = rng.random_range(0..reset_frames.len());
+                            let frame = reset_frames.swap_remove(index);
+                            pending.reset_stream.push((id, ERROR, frame));
+                        }
+                    }
+                }
+
+                // The stream is done once the peer knows how it ended and has all the data that
+                // is still due
+                let due = match plain_reset {
+                    true => 0,
+                    false => reliable.unwrap_or(written),
+                };
+                let data_acked = acked[..due as usize].iter().all(|&x| x);
+                let done = match plain_reset || reliable.is_some() {
+                    true => reset_acked && data_acked,
+                    false => finished && fin_acked && data_acked,
+                };
+                assert_eq!(!server.send.contains_key(&id), done, "{context}");
+                assert!(server.buffered_data <= written, "{context}");
+                if done {
+                    assert_eq!(server.buffered_data, 0, "{context}");
+                    assert_eq!(server.send_streams, 0, "{context}");
+                    // Only a stream that finished says so
+                    let finished_event = std::iter::from_fn(|| server.poll())
+                        .any(|event| event == StreamEvent::Finished { id });
+                    assert_eq!(
+                        finished_event,
+                        !plain_reset && reliable.is_none(),
+                        "{context}"
+                    );
+                    break;
+                }
+            }
+        }
+    }
+
     #[test]
     fn stop_after_reset_flow_control() {
         let mut client = make(Side::Client);
@@ -3890,3 +4250,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "state_reset_at_tests.rs"]
+mod reset_at_tests;

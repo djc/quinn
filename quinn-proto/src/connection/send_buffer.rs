@@ -662,6 +662,59 @@ mod tests {
         assert_eq!(buf.buffered(), 0);
     }
 
+    #[test]
+    fn truncate_keeps_reliable_segment_until_acked() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        /// Segment data that records when it is dropped, as an application that ties resources
+        /// to the buffers it writes would
+        struct Tracked(Arc<AtomicBool>, &'static [u8]);
+
+        impl AsRef<[u8]> for Tracked {
+            fn as_ref(&self) -> &[u8] {
+                self.1
+            }
+        }
+
+        impl Drop for Tracked {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+
+        let first = Arc::new(AtomicBool::new(false));
+        let second = Arc::new(AtomicBool::new(false));
+        let mut buf = SendBuffer::new();
+        buf.write(Bytes::from_owner(Tracked(first.clone(), b"Hello, ")));
+        buf.write(Bytes::from_owner(Tracked(second.clone(), b"world!")));
+        assert_eq!(buf.poll_transmit(32), (0..13, true));
+
+        buf.truncate(3);
+        assert!(
+            second.load(Ordering::Relaxed),
+            "abandoned segment is dropped"
+        );
+        assert!(
+            !first.load(Ordering::Relaxed),
+            "segment with reliable data is kept until acknowledged"
+        );
+        assert_eq!(aggregate_unacked(&buf), b"Hel");
+        assert_eq!(buf.buffered(), 7, "the whole segment counts");
+
+        // A smaller reliable size trims the same segment further
+        buf.truncate(2);
+        assert_eq!(buf.buffered(), 7);
+        buf.ack(1..2);
+        assert!(!first.load(Ordering::Relaxed));
+        buf.ack(0..1);
+        assert!(first.load(Ordering::Relaxed));
+        assert!(buf.is_fully_acked());
+        assert_eq!(buf.buffered(), 0);
+    }
+
     fn aggregate_unacked(buf: &SendBuffer) -> Vec<u8> {
         let mut result = Vec::new();
         for segment in buf.unacked_segments.iter() {
