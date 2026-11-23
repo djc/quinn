@@ -44,7 +44,9 @@ use tracing::{error_span, info};
 use tracing_subscriber::EnvFilter;
 use udp::RecvMeta;
 
-use super::{ClientConfig, Endpoint, EndpointConfig, RecvStream, SendStream, TransportConfig};
+use super::{
+    ClientConfig, Endpoint, EndpointConfig, Incoming, RecvStream, SendStream, TransportConfig,
+};
 
 #[test]
 fn handshake_timeout() {
@@ -430,6 +432,66 @@ async fn accept_without_endpoint_lock() {
     let (accepted, connected) = join!(incoming, connecting);
     let _server_connection = accepted.unwrap();
     let _client_connection = connected.unwrap();
+}
+
+/// Nor must it keep a connection attempt from being answered, unless it's accepted
+#[tokio::test]
+async fn incoming_answered_without_endpoint_lock() {
+    let _guard = subscribe();
+    let factory = EndpointFactory::new();
+    let server = factory.endpoint();
+    let client = factory.endpoint();
+    let addr = server.local_addr().unwrap();
+    // Take the attempt that the driver has passed on, and answer it, all under the lock
+    let answer = |answer: fn(Incoming)| {
+        let server = server.clone();
+        while_endpoint_locked(&server.clone(), move || {
+            answer(block_on(server.accept()).expect("endpoint is open"));
+        })
+    };
+
+    let connecting = client.connect(addr, "localhost").unwrap();
+    wait_for_incoming(&server).await;
+    answer(|incoming| {
+        assert!(!incoming.remote_address_validated());
+        incoming.retry().unwrap();
+    });
+    let incoming = timeout(Duration::from_secs(5), server.accept())
+        .await
+        .expect("Retry must reach the client")
+        .unwrap();
+    assert!(incoming.remote_address_validated());
+    let (accepted, connected) = join!(incoming, connecting);
+    let _server_connection = accepted.unwrap();
+    let _client_connection = connected.unwrap();
+
+    for refuse in [Incoming::refuse, |incoming| drop(incoming)] {
+        let connecting = client.connect(addr, "localhost").unwrap();
+        wait_for_incoming(&server).await;
+        answer(refuse);
+        let error = timeout(Duration::from_secs(5), connecting)
+            .await
+            .expect("refusal must reach the client")
+            .expect_err("attempt must be refused");
+        assert!(matches!(error, crate::ConnectionError::ConnectionClosed(_)));
+    }
+
+    let _connecting = client.connect(addr, "localhost").unwrap();
+    wait_for_incoming(&server).await;
+    answer(Incoming::ignore);
+
+    // The driver is told of each answer, which is when the endpoint forgets the attempt
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let stats = server.stats();
+            if (stats.refused_handshakes, stats.ignored_handshakes) == (2, 1) {
+                break;
+            }
+            sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("driver must learn of the answers");
 }
 
 /// Wait for the driver of `endpoint` to pass on a connection attempt

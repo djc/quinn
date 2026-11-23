@@ -283,6 +283,11 @@ impl Endpoint {
         let mut inner = self.inner.state.lock().unwrap();
         inner.prev_socket = Some(mem::replace(&mut inner.socket, socket));
         inner.sender = inner.socket.create_sender();
+        self.inner
+            .responder
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .sender = inner.socket.create_sender();
         inner.ipv6 = addr.is_ipv6();
 
         // Update connection socket references
@@ -405,6 +410,8 @@ impl Future for EndpointDriver {
 
         let now = endpoint.runtime.now();
         let mut keep_going = false;
+        // First, to make room for the attempts that this pass receives
+        keep_going |= endpoint.handle_releases(cx);
         keep_going |= endpoint.drive_recv(cx, now)?;
         keep_going |= endpoint.handle_events(cx, &self.0.shared);
 
@@ -464,7 +471,29 @@ pub(crate) struct EndpointInner {
     /// lock is only ever held to move attempts in or out. When taken together with `state`, it's
     /// taken second.
     incoming: Mutex<IncomingQueue>,
+    /// Answers connection attempts that aren't accepted, which doesn't need `state` either
+    ///
+    /// When taken together with `state`, it's taken second.
+    responder: Mutex<Responder>,
+    /// Tells the driver which connection attempts the endpoint can forget
+    released: mpsc::UnboundedSender<(Answer, proto::IncomingRelease)>,
     pub(crate) shared: Shared,
+}
+
+/// What it takes to answer a connection attempt without [`State`]
+#[derive(Debug)]
+struct Responder {
+    inner: proto::Responder,
+    sender: Pin<Box<dyn UdpSender>>,
+}
+
+/// What became of a connection attempt that wasn't accepted
+#[derive(Debug)]
+enum Answer {
+    Retry,
+    Refusal,
+    /// It was ignored
+    None,
 }
 
 impl Drop for EndpointInner {
@@ -564,28 +593,35 @@ impl EndpointInner {
     }
 
     pub(crate) fn refuse(&self, incoming: proto::Incoming) {
-        // Also called by Incoming::drop, which must tolerate a driver panic.
-        let Ok(mut state) = self.state.lock() else {
+        // Also called by Incoming::drop, which must not panic
+        let Ok(mut responder) = self.responder.lock() else {
+            self.release(Answer::Refusal, incoming.ignore());
             return;
         };
-        state.stats.refused_handshakes += 1;
         let mut response_buffer = Vec::new();
-        let transmit = state.inner.refuse(incoming, &mut response_buffer);
-        respond(transmit, &response_buffer, &mut state.sender);
+        let (transmit, release) = responder.inner.refuse(incoming, &mut response_buffer);
+        self.release(Answer::Refusal, release);
+        respond(transmit, &response_buffer, &mut responder.sender);
     }
 
     pub(crate) fn retry(&self, incoming: proto::Incoming) -> Result<(), proto::RetryError> {
-        let mut state = self.state.lock().unwrap();
+        let mut responder = self.responder.lock().unwrap();
         let mut response_buffer = Vec::new();
-        let transmit = state.inner.retry(incoming, &mut response_buffer)?;
-        respond(transmit, &response_buffer, &mut state.sender);
+        let (transmit, release) = responder.inner.retry(incoming, &mut response_buffer)?;
+        // Before the peer can react to the response, as its next packet may need the room
+        self.release(Answer::Retry, release);
+        respond(transmit, &response_buffer, &mut responder.sender);
         Ok(())
     }
 
     pub(crate) fn ignore(&self, incoming: proto::Incoming) {
-        let mut state = self.state.lock().unwrap();
-        state.stats.ignored_handshakes += 1;
-        state.inner.ignore(incoming);
+        self.release(Answer::None, incoming.ignore());
+    }
+
+    /// Have the driver forget a connection attempt, the next time it runs
+    fn release(&self, answer: Answer, release: proto::IncomingRelease) {
+        // The receiver is in `state`, which lives as long as `self`
+        let _ = self.released.send((answer, release));
     }
 }
 
@@ -601,6 +637,8 @@ pub(crate) struct State {
     driver: Option<Waker>,
     ipv6: bool,
     events: mpsc::UnboundedReceiver<(ConnectionHandle, EndpointEvent)>,
+    /// Connection attempts that were answered or ignored without this state
+    released: mpsc::UnboundedReceiver<(Answer, proto::IncomingRelease)>,
     driver_lost: bool,
     runtime: Arc<dyn Runtime>,
     stats: EndpointStats,
@@ -653,6 +691,25 @@ impl State {
         Ok(poll_res.keep_going)
     }
 
+    /// Forget connection attempts that were answered or ignored
+    fn handle_releases(&mut self, cx: &mut Context<'_>) -> bool {
+        for _ in 0..IO_LOOP_BOUND {
+            let (answer, release) = match self.released.poll_recv(cx) {
+                Poll::Ready(Some(x)) => x,
+                Poll::Ready(None) => unreachable!("EndpointInner owns the sender"),
+                Poll::Pending => return false,
+            };
+            match answer {
+                Answer::Retry => {}
+                Answer::Refusal => self.stats.refused_handshakes += 1,
+                Answer::None => self.stats.ignored_handshakes += 1,
+            }
+            self.inner.release(release);
+        }
+
+        true
+    }
+
     fn handle_events(&mut self, cx: &mut Context<'_>, shared: &Shared) -> bool {
         for _ in 0..IO_LOOP_BOUND {
             let (ch, event) = match self.events.poll_recv(cx) {
@@ -694,6 +751,9 @@ impl Drop for State {
     fn drop(&mut self) {
         for incoming in self.recv_state.incoming.drain(..) {
             self.inner.ignore(incoming);
+        }
+        while let Ok((_, release)) = self.released.try_recv() {
+            self.inner.release(release);
         }
     }
 }
@@ -851,15 +911,21 @@ pub(crate) struct EndpointRef(Arc<EndpointInner>);
 impl EndpointRef {
     pub(crate) fn new(
         socket: Box<dyn AsyncUdpSocket>,
-        inner: proto::Endpoint,
+        mut inner: proto::Endpoint,
         ipv6: bool,
         runtime: Arc<dyn Runtime>,
     ) -> Self {
         let (sender, events) = mpsc::unbounded_channel();
+        let (release_sender, released) = mpsc::unbounded_channel();
         let recv_state = RecvState::new(sender, socket.max_receive_segments(), &inner);
         let sender = socket.create_sender();
         Self(Arc::new(EndpointInner {
             incoming: Mutex::default(),
+            responder: Mutex::new(Responder {
+                inner: inner.responder(),
+                sender: socket.create_sender(),
+            }),
+            released: release_sender,
             shared: Shared {
                 incoming: Notify::new(),
                 idle: Notify::new(),
@@ -872,6 +938,7 @@ impl EndpointRef {
                 inner,
                 ipv6,
                 events,
+                released,
                 driver: None,
                 driver_lost: false,
                 recv_state,
