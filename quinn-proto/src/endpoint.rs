@@ -593,8 +593,7 @@ impl Endpoint {
 
         if self.cids_exhausted() {
             debug!("refusing connection");
-            let response = self.refusal(&incoming, buf);
-            self.ignore(incoming);
+            let response = self.refuse(incoming, buf);
             return Err(Box::new(AcceptError {
                 cause: ConnectionError::CidsExhausted,
                 response: Some(response),
@@ -778,34 +777,10 @@ impl Endpoint {
 
     /// Reject this incoming connection attempt
     pub fn refuse(&mut self, incoming: Incoming, buf: &mut Vec<u8>) -> Transmit {
-        self.remove_incoming_state(&incoming);
-        let transmit = self.refusal(&incoming, buf);
-        incoming.improper_drop_warner.dismiss();
+        let local_id = self.local_cid_generator.generate_cid();
+        let transmit = incoming.refusal(local_id, buf);
+        self.ignore(incoming);
         transmit
-    }
-
-    /// Encode a close refusing an incoming connection attempt
-    fn refusal(&mut self, incoming: &Incoming, buf: &mut Vec<u8>) -> Transmit {
-        let derived;
-        let crypto = match &incoming.packet {
-            FirstPacket::Decrypted(first) => &first.crypto,
-            FirstPacket::Protected(_) | FirstPacket::Invalid => {
-                derived = incoming
-                    .server_config
-                    .crypto
-                    .initial_keys(incoming.version, incoming.dst_cid)
-                    .expect("version was accepted when the first packet arrived");
-                &derived
-            }
-        };
-        self.initial_close(
-            incoming.version,
-            incoming.addresses,
-            crypto,
-            incoming.src_cid,
-            TransportError::CONNECTION_REFUSED(""),
-            buf,
-        )
     }
 
     /// Respond with a retry packet, requiring the client to retry with address validation
@@ -816,45 +791,15 @@ impl Endpoint {
             return Err(RetryError(Box::new(incoming)));
         }
 
-        self.remove_incoming_state(&incoming);
-        incoming.improper_drop_warner.dismiss();
-
-        // First Initial
         // The peer will use this as the DCID of its following Initials. Initial DCIDs are
         // looked up separately from Handshake/Data DCIDs, so there is no risk of collision
         // with established connections. In the unlikely event that a collision occurs
         // between two connections in the initial phase, both will fail fast and may be
         // retried by the application layer.
         let loc_cid = self.local_cid_generator.generate_cid();
-
-        let payload = TokenPayload::Retry {
-            address: incoming.addresses.remote,
-            orig_dst_cid: incoming.dst_cid,
-            issued: incoming.server_config.time_source.now(),
-        };
-        let token = Token::new(payload, &mut self.rng).encode(&*incoming.server_config.token_key);
-
-        let header = Header::Retry {
-            src_cid: loc_cid,
-            dst_cid: incoming.src_cid,
-            version: incoming.version,
-        };
-
-        header.encode(buf);
-        buf.put_slice(&token);
-        buf.extend_from_slice(&incoming.server_config.crypto.retry_tag(
-            incoming.version,
-            incoming.dst_cid,
-            buf,
-        ));
-
-        Ok(Transmit {
-            destination: incoming.addresses.remote,
-            ecn: None,
-            size: buf.len(),
-            segment_size: None,
-            src_ip: incoming.addresses.local_ip,
-        })
+        let transmit = incoming.retry_packet(loc_cid, &mut self.rng, buf);
+        self.ignore(incoming);
+        Ok(transmit)
     }
 
     /// Ignore this incoming connection attempt, not sending any packet in response
@@ -991,28 +936,7 @@ impl Endpoint {
         // shouldn't respond, and if it does, and the CID collides, we'll just drop the
         // unexpected response.
         let local_id = self.local_cid_generator.generate_cid();
-        let number = PacketNumber::U8(0);
-        let header = Header::Initial(InitialHeader {
-            dst_cid: remote_id,
-            src_cid: local_id,
-            number,
-            token: Bytes::new(),
-            version,
-        });
-
-        let partial_encode = header.encode(buf);
-        let max_len =
-            INITIAL_MTU as usize - partial_encode.header_len - crypto.packet.local.tag_len();
-        frame::Close::from(reason).encode(buf, max_len);
-        buf.resize(buf.len() + crypto.packet.local.tag_len(), 0);
-        partial_encode.finish(buf, &*crypto.header.local, Some((0, &*crypto.packet.local)));
-        Transmit {
-            destination: addresses.remote,
-            ecn: None,
-            size: buf.len(),
-            segment_size: None,
-            src_ip: addresses.local_ip,
-        }
+        encode_initial_close(version, addresses, crypto, remote_id, local_id, reason, buf)
     }
 
     /// Access the configuration used by this endpoint
@@ -1231,6 +1155,39 @@ pub(crate) struct ConnectionMeta {
     reset_token: Option<(SocketAddr, ResetToken)>,
 }
 
+/// Encode a close in an Initial packet sent from `local_id`
+fn encode_initial_close(
+    version: u32,
+    addresses: FourTuple,
+    crypto: &Keys,
+    remote_id: ConnectionId,
+    local_id: ConnectionId,
+    reason: TransportError,
+    buf: &mut Vec<u8>,
+) -> Transmit {
+    let number = PacketNumber::U8(0);
+    let header = Header::Initial(InitialHeader {
+        dst_cid: remote_id,
+        src_cid: local_id,
+        number,
+        token: Bytes::new(),
+        version,
+    });
+
+    let partial_encode = header.encode(buf);
+    let max_len = INITIAL_MTU as usize - partial_encode.header_len - crypto.packet.local.tag_len();
+    frame::Close::from(reason).encode(buf, max_len);
+    buf.resize(buf.len() + crypto.packet.local.tag_len(), 0);
+    partial_encode.finish(buf, &*crypto.header.local, Some((0, &*crypto.packet.local)));
+    Transmit {
+        destination: addresses.remote,
+        ecn: None,
+        size: buf.len(),
+        segment_size: None,
+        src_ip: addresses.local_ip,
+    }
+}
+
 /// Internal identifier for a `Connection` currently associated with an endpoint
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub struct ConnectionHandle(pub usize);
@@ -1365,6 +1322,63 @@ impl Incoming {
             crypto,
         }));
         true
+    }
+
+    /// Encode a Retry packet sent from `loc_cid`
+    fn retry_packet(&self, loc_cid: ConnectionId, rng: &mut StdRng, buf: &mut Vec<u8>) -> Transmit {
+        let payload = TokenPayload::Retry {
+            address: self.addresses.remote,
+            orig_dst_cid: self.dst_cid,
+            issued: self.server_config.time_source.now(),
+        };
+        let token = Token::new(payload, rng).encode(&*self.server_config.token_key);
+
+        let header = Header::Retry {
+            src_cid: loc_cid,
+            dst_cid: self.src_cid,
+            version: self.version,
+        };
+
+        header.encode(buf);
+        buf.put_slice(&token);
+        buf.extend_from_slice(&self.server_config.crypto.retry_tag(
+            self.version,
+            self.dst_cid,
+            buf,
+        ));
+
+        Transmit {
+            destination: self.addresses.remote,
+            ecn: None,
+            size: buf.len(),
+            segment_size: None,
+            src_ip: self.addresses.local_ip,
+        }
+    }
+
+    /// Encode a close refusing the attempt, sent from `local_id`
+    fn refusal(&self, local_id: ConnectionId, buf: &mut Vec<u8>) -> Transmit {
+        let derived;
+        let crypto = match &self.packet {
+            FirstPacket::Decrypted(first) => &first.crypto,
+            FirstPacket::Protected(_) | FirstPacket::Invalid => {
+                derived = self
+                    .server_config
+                    .crypto
+                    .initial_keys(self.version, self.dst_cid)
+                    .expect("version was accepted when the first packet arrived");
+                &derived
+            }
+        };
+        encode_initial_close(
+            self.version,
+            self.addresses,
+            crypto,
+            self.src_cid,
+            local_id,
+            TransportError::CONNECTION_REFUSED(""),
+            buf,
+        )
     }
 }
 
