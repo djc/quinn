@@ -172,6 +172,166 @@ fn invalid_initials_are_ignored() {
     assert_eq!(derivations.load(Ordering::Relaxed), 0);
 }
 
+/// A `Responder` answers without the endpoint, which knows the attempt until it's released
+#[test]
+fn responder_retry() {
+    let _guard = subscribe();
+    let now = Instant::now();
+    let dst_cid = ConnectionId::new(&[1; 8]);
+    let mut config = server_config();
+    config.max_incoming(1);
+    let derivations = count_initial_keys(&mut config);
+    let mut endpoint = Endpoint::new(Default::default(), Some(Arc::new(config)), true);
+    let mut responder = endpoint.responder();
+
+    let incoming = new_incoming(&mut endpoint, now, initial_packet(dst_cid, &[]));
+    let mut buf = Vec::new();
+    let (transmit, release) = responder.retry(incoming, &mut buf).unwrap();
+    assert_eq!(transmit.destination, CLIENT);
+    assert_eq!(transmit.size, buf.len());
+    assert_eq!(buf[0] & 0xf0, 0xf0, "expected a Retry packet");
+    assert_eq!(derivations.load(Ordering::Relaxed), 0);
+
+    // A retransmission is still taken to belong to the attempt, and no other attempt fits
+    let mut buf = Vec::new();
+    let packet = initial_packet(dst_cid, &[]);
+    assert!(
+        endpoint
+            .handle(now, CLIENT, None, None, packet, &mut buf)
+            .is_none()
+    );
+    assert_eq!(
+        endpoint.incoming_buffer_bytes(),
+        u64::from(MIN_INITIAL_SIZE)
+    );
+    let packet = initial_packet(ConnectionId::new(&[3; 8]), &[]);
+    assert!(
+        endpoint
+            .handle(now, CLIENT, None, None, packet, &mut buf)
+            .is_none()
+    );
+
+    endpoint.release(release);
+    assert_eq!(endpoint.incoming_buffer_bytes(), 0);
+    let retransmitted = new_incoming(&mut endpoint, now, initial_packet(dst_cid, &[]));
+    endpoint.ignore(retransmitted);
+}
+
+/// Like [`Endpoint::retry()`], a `Responder` hands back an attempt that can't be retried
+#[test]
+fn responder_retry_of_validated_incoming() {
+    let _guard = subscribe();
+    let now = Instant::now();
+    let dst_cid = ConnectionId::new(&[1; 8]);
+    let config = Arc::new(server_config());
+    let payload = TokenPayload::Retry {
+        address: CLIENT,
+        orig_dst_cid: ConnectionId::new(&[3; 8]),
+        issued: config.time_source.now(),
+    };
+    let token = Token::new(payload, &mut rand::rng()).encode(&*config.token_key);
+    let mut endpoint = Endpoint::new(Default::default(), Some(config), true);
+    let mut responder = endpoint.responder();
+
+    let incoming = new_incoming(&mut endpoint, now, initial_packet(dst_cid, &token));
+    assert!(!incoming.may_retry());
+    let mut buf = Vec::new();
+    let incoming = responder
+        .retry(incoming, &mut buf)
+        .unwrap_err()
+        .into_incoming();
+    assert!(buf.is_empty());
+    endpoint.ignore(incoming);
+}
+
+/// A `Responder` protects a refusal with the keys that decrypted the packet, or derives them
+#[test]
+fn responder_refuse() {
+    let _guard = subscribe();
+    let now = Instant::now();
+    let dst_cid = ConnectionId::new(&[1; 8]);
+    let mut config = server_config();
+    let derivations = count_initial_keys(&mut config);
+    let mut endpoint = Endpoint::new(Default::default(), Some(Arc::new(config)), true);
+    let mut responder = endpoint.responder();
+
+    let mut incoming = new_incoming(&mut endpoint, now, initial_packet(dst_cid, &[]));
+    assert!(incoming.decrypt());
+    let mut buf = Vec::new();
+    let (transmit, release) = responder.refuse(incoming, &mut buf);
+    assert_eq!(transmit.destination, CLIENT);
+    assert_eq!(transmit.size, buf.len());
+    assert_eq!(buf[0] & 0xf0, 0xc0, "expected an Initial packet");
+    assert_eq!(derivations.load(Ordering::Relaxed), 1);
+    endpoint.release(release);
+
+    let incoming = new_incoming(&mut endpoint, now, initial_packet(dst_cid, &[]));
+    let (_, release) = responder.refuse(incoming, &mut Vec::new());
+    assert_eq!(derivations.load(Ordering::Relaxed), 2);
+    endpoint.release(release);
+    assert_eq!(endpoint.known_connections(), 0);
+}
+
+/// A client completes its handshake after a Retry that a `Responder` built
+#[test]
+fn responder_retry_handshake() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let mut responder = pair.server.endpoint.responder();
+    pair.server.handle_incoming = Box::new(|incoming| match incoming.remote_address_validated() {
+        true => IncomingConnectionBehavior::Accept,
+        false => IncomingConnectionBehavior::Wait,
+    });
+
+    let client_ch = pair.begin_connect(client_config());
+    pair.drive_client();
+    pair.server.drive_incoming(pair.time, pair.client.addr);
+    let incoming = pair.server.waiting_incoming.pop().unwrap();
+    let mut buf = Vec::new();
+    let (transmit, release) = responder.retry(incoming, &mut buf).unwrap();
+    pair.server.outbound.push_back((transmit, buf.into()));
+    pair.server.endpoint.release(release);
+    pair.drive();
+
+    pair.server.assert_accept();
+    assert_matches!(
+        pair.client_conn_mut(client_ch).poll(),
+        Some(Event::HandshakeDataReady)
+    );
+    assert_matches!(
+        pair.client_conn_mut(client_ch).poll(),
+        Some(Event::Connected)
+    );
+}
+
+/// A client understands a refusal that a `Responder` built
+#[test]
+fn responder_refuse_handshake() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let mut responder = pair.server.endpoint.responder();
+    pair.server.handle_incoming = Box::new(|_| IncomingConnectionBehavior::Wait);
+
+    let client_ch = pair.begin_connect(client_config());
+    pair.drive_client();
+    pair.server.drive_incoming(pair.time, pair.client.addr);
+    let incoming = pair.server.waiting_incoming.pop().unwrap();
+    let mut buf = Vec::new();
+    let (transmit, release) = responder.refuse(incoming, &mut buf);
+    pair.server.outbound.push_back((transmit, buf.into()));
+    pair.server.endpoint.release(release);
+    pair.drive();
+
+    pair.server.assert_no_accept();
+    assert_matches!(
+        pair.client_conn_mut(client_ch).poll(),
+        Some(Event::ConnectionLost {
+            reason: ConnectionError::ConnectionClosed(close)
+        }) if close.error_code == TransportErrorCode::CONNECTION_REFUSED
+    );
+    assert_eq!(pair.server.known_connections(), 0);
+}
+
 const CLIENT: SocketAddr = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 4433);
 
 /// Feed `packet` to `endpoint`, expecting it to start a connection attempt

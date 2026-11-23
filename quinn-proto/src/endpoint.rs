@@ -807,14 +807,27 @@ impl Endpoint {
     /// Doing this actively, rather than merely dropping the [`Incoming`], is necessary to prevent
     /// memory leaks due to state within [`Endpoint`] tracking the incoming connection.
     pub fn ignore(&mut self, incoming: Incoming) {
-        self.remove_incoming_state(&incoming);
-        incoming.improper_drop_warner.dismiss();
+        self.release(incoming.ignore());
     }
 
-    /// Remove endpoint state associated with an `Incoming`.
-    fn remove_incoming_state(&mut self, incoming: &Incoming) {
-        self.index.remove_initial(incoming.dst_cid);
-        self.remove_incoming_buffer(incoming.incoming_idx);
+    /// Create a [`Responder`] for connection attempts made to this endpoint
+    pub fn responder(&mut self) -> Responder {
+        let mut seed = [0; 32];
+        self.rng.fill_bytes(&mut seed);
+        Responder {
+            cid_generator: (self.config.connection_id_generator_factory.as_ref())(),
+            rng: StdRng::from_seed(seed),
+        }
+    }
+
+    /// Forget a connection attempt that was answered by a [`Responder`], or ignored
+    ///
+    /// Until then the attempt counts toward [`ServerConfig::max_incoming()`], and datagrams
+    /// addressed to it are buffered.
+    pub fn release(&mut self, release: IncomingRelease) {
+        self.index.remove_initial(release.dst_cid);
+        self.remove_incoming_buffer(release.incoming_idx);
+        release.improper_drop_warner.dismiss();
     }
 
     fn remove_incoming_buffer(&mut self, incoming_idx: usize) -> IncomingBuffer {
@@ -1324,6 +1337,18 @@ impl Incoming {
         true
     }
 
+    /// Ignore this connection attempt, not sending any packet in response
+    ///
+    /// Unlike [`Endpoint::ignore()`], this needs no access to the endpoint. The attempt stays known
+    /// to it until the result is passed to [`Endpoint::release()`].
+    pub fn ignore(self) -> IncomingRelease {
+        IncomingRelease {
+            dst_cid: self.dst_cid,
+            incoming_idx: self.incoming_idx,
+            improper_drop_warner: self.improper_drop_warner,
+        }
+    }
+
     /// Encode a Retry packet sent from `loc_cid`
     fn retry_packet(&self, loc_cid: ConnectionId, rng: &mut StdRng, buf: &mut Vec<u8>) -> Transmit {
         let payload = TokenPayload::Retry {
@@ -1393,6 +1418,74 @@ impl fmt::Debug for Incoming {
             .field("incoming_idx", &self.incoming_idx)
             // improper drop warner contains no information
             .finish_non_exhaustive()
+    }
+}
+
+/// Answers connection attempts for an [`Endpoint`], without access to it
+///
+/// [`Endpoint::retry()`] and [`Endpoint::refuse()`] hold the endpoint for all of their work, most
+/// of which is building a packet. A `Responder` builds the same packets on its own, so that this
+/// can run concurrently with other operations on the endpoint, e.g. outside a lock guarding it.
+/// The endpoint is involved only afterwards, and only to forget the attempt: each response comes
+/// with an [`IncomingRelease`] that must be passed to [`Endpoint::release()`].
+///
+/// Created by [`Endpoint::responder()`].
+pub struct Responder {
+    cid_generator: Box<dyn ConnectionIdGenerator>,
+    rng: StdRng,
+}
+
+impl Responder {
+    /// Respond with a retry packet, requiring the client to retry with address validation
+    ///
+    /// Errors if `incoming.may_retry()` is false.
+    pub fn retry(
+        &mut self,
+        incoming: Incoming,
+        buf: &mut Vec<u8>,
+    ) -> Result<(Transmit, IncomingRelease), RetryError> {
+        if !incoming.may_retry() {
+            return Err(RetryError(Box::new(incoming)));
+        }
+
+        let loc_cid = self.cid_generator.generate_cid();
+        let transmit = incoming.retry_packet(loc_cid, &mut self.rng, buf);
+        Ok((transmit, incoming.ignore()))
+    }
+
+    /// Reject this incoming connection attempt
+    pub fn refuse(&mut self, incoming: Incoming, buf: &mut Vec<u8>) -> (Transmit, IncomingRelease) {
+        let local_id = self.cid_generator.generate_cid();
+        let transmit = incoming.refusal(local_id, buf);
+        (transmit, incoming.ignore())
+    }
+}
+
+impl fmt::Debug for Responder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Responder").finish_non_exhaustive()
+    }
+}
+
+/// What an [`Endpoint`] still holds for a connection attempt that was answered or ignored without
+/// it
+///
+/// Must be passed to [`Endpoint::release()`], to prevent memory leaks due to state within the
+/// endpoint tracking the attempt.
+#[must_use = "the endpoint keeps state for the attempt until this is passed to Endpoint::release()"]
+pub struct IncomingRelease {
+    dst_cid: ConnectionId,
+    incoming_idx: usize,
+    improper_drop_warner: IncomingImproperDropWarner,
+}
+
+impl fmt::Debug for IncomingRelease {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IncomingRelease")
+            .field("dst_cid", &self.dst_cid)
+            .field("incoming_idx", &self.incoming_idx)
+            // improper drop warner contains no information
+            .finish()
     }
 }
 
