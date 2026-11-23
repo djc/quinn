@@ -408,6 +408,61 @@ struct LockProbingServerConfig {
     probe: Arc<LockProbe>,
 }
 
+/// The driver holds the endpoint lock while it receives, which mustn't keep a connection attempt
+/// it has passed on from being taken
+#[tokio::test]
+async fn accept_without_endpoint_lock() {
+    let _guard = subscribe();
+    let factory = EndpointFactory::new();
+    let server = factory.endpoint();
+    let client = factory.endpoint();
+
+    let connecting = client
+        .connect(server.local_addr().unwrap(), "localhost")
+        .unwrap();
+    wait_for_incoming(&server).await;
+    let incoming = while_endpoint_locked(&server, {
+        let server = server.clone();
+        move || block_on(server.accept())
+    })
+    .expect("endpoint is open");
+
+    let (accepted, connected) = join!(incoming, connecting);
+    let _server_connection = accepted.unwrap();
+    let _client_connection = connected.unwrap();
+}
+
+/// Wait for the driver of `endpoint` to pass on a connection attempt
+async fn wait_for_incoming(endpoint: &Endpoint) {
+    timeout(Duration::from_secs(5), async {
+        while endpoint.inner.pending_incoming() == 0 {
+            sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("connection attempt must arrive");
+}
+
+/// Run `work` on another thread while this one holds the lock of `endpoint`
+fn while_endpoint_locked<T: Send + 'static>(
+    endpoint: &Endpoint,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    let _lock = endpoint.inner.state.lock().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(work()));
+    rx.recv_timeout(Duration::from_secs(5))
+        .expect("work must not wait for the endpoint lock")
+}
+
+/// Run a future that needs no runtime to completion
+fn block_on<T>(future: impl Future<Output = T>) -> T {
+    Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(future)
+}
+
 /// Checks that work is done without holding the lock of an endpoint
 #[derive(Default)]
 struct LockProbe {

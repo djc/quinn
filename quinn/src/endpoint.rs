@@ -336,6 +336,7 @@ impl Endpoint {
                 reason: reason.clone(),
             });
         }
+        self.inner.incoming.lock().unwrap().closed = true;
         self.inner.shared.incoming.notify_waiters();
     }
 
@@ -408,6 +409,11 @@ impl Future for EndpointDriver {
         keep_going |= endpoint.handle_events(cx, &self.0.shared);
 
         if !endpoint.recv_state.incoming.is_empty() {
+            let mut incoming = self.0.incoming.lock().unwrap();
+            incoming
+                .queue
+                .extend(endpoint.recv_state.incoming.drain(..));
+            drop(incoming);
             self.0.shared.incoming.notify_waiters();
         }
 
@@ -431,6 +437,11 @@ impl Drop for EndpointDriver {
         // The driver may have panicked while holding this lock. Still notify its dependents.
         let mut endpoint = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
         endpoint.driver_lost = true;
+        self.0
+            .incoming
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .driver_lost = true;
         self.0.shared.incoming.notify_waiters();
         // Drop all outgoing channels, signaling the termination of the endpoint to the associated
         // connections.
@@ -447,10 +458,46 @@ impl Drop for EndpointDriver {
 #[derive(Debug)]
 pub(crate) struct EndpointInner {
     pub(crate) state: Mutex<State>,
+    /// Connection attempts for [`Endpoint::accept()`], which doesn't need `state` to take them
+    ///
+    /// The driver holds `state` while it receives, so whatever else needs it waits for that. This
+    /// lock is only ever held to move attempts in or out. When taken together with `state`, it's
+    /// taken second.
+    incoming: Mutex<IncomingQueue>,
     pub(crate) shared: Shared,
 }
 
+impl Drop for EndpointInner {
+    fn drop(&mut self) {
+        let state = self.state.get_mut().unwrap_or_else(PoisonError::into_inner);
+        let incoming = self
+            .incoming
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        for incoming in incoming.queue.drain(..) {
+            state.inner.ignore(incoming);
+        }
+    }
+}
+
+/// Connection attempts that [`Endpoint::accept()`] hasn't yielded yet
+#[derive(Debug, Default)]
+struct IncomingQueue {
+    queue: VecDeque<proto::Incoming>,
+    /// Set if the endpoint has been manually closed
+    closed: bool,
+    /// Set if the driver is gone
+    driver_lost: bool,
+}
+
 impl EndpointInner {
+    /// Number of connection attempts that [`Endpoint::accept()`] hasn't yielded yet
+    // The tests that use this are the ones a TLS provider is needed for
+    #[cfg(all(test, any(feature = "rustls-aws-lc-rs", feature = "rustls-ring")))]
+    pub(crate) fn pending_incoming(&self) -> usize {
+        self.incoming.lock().unwrap().queue.len()
+    }
+
     pub(crate) fn accept(
         &self,
         mut incoming: proto::Incoming,
@@ -773,22 +820,21 @@ impl Future for Accept<'_> {
     type Output = Option<Incoming>;
     fn poll(self: Pin<&mut Self>, ctx: &mut Context<'_>) -> Poll<Self::Output> {
         let mut this = self.project();
-        let mut endpoint = this.endpoint.inner.state.lock().unwrap();
-        if endpoint.driver_lost {
+        let mut pending = this.endpoint.inner.incoming.lock().unwrap();
+        if pending.driver_lost {
             return Poll::Ready(None);
         }
-        if let Some(incoming) = endpoint.recv_state.incoming.pop_front() {
-            // Release the mutex lock on endpoint so cloning it doesn't deadlock
-            drop(endpoint);
+        if let Some(incoming) = pending.queue.pop_front() {
+            drop(pending);
             let incoming = Incoming::new(incoming, this.endpoint.inner.clone());
             return Poll::Ready(Some(incoming));
         }
-        if endpoint.recv_state.connections.close.is_some() {
+        if pending.closed {
             return Poll::Ready(None);
         }
         loop {
             match this.notify.as_mut().poll(ctx) {
-                // `state` lock ensures we didn't race with readiness
+                // `incoming` lock ensures we didn't race with readiness
                 Poll::Pending => return Poll::Pending,
                 // Spurious wakeup, get a new future
                 Poll::Ready(()) => this
@@ -813,6 +859,7 @@ impl EndpointRef {
         let recv_state = RecvState::new(sender, socket.max_receive_segments(), &inner);
         let sender = socket.create_sender();
         Self(Arc::new(EndpointInner {
+            incoming: Mutex::default(),
             shared: Shared {
                 incoming: Notify::new(),
                 idle: Notify::new(),
@@ -868,7 +915,8 @@ impl std::ops::Deref for EndpointRef {
 
 /// State directly involved in handling incoming packets
 struct RecvState {
-    incoming: VecDeque<proto::Incoming>,
+    /// Connection attempts that the driver has yet to hand over to [`EndpointInner::incoming`]
+    incoming: Vec<proto::Incoming>,
     connections: ConnectionSet,
     recv_buf: Box<[u8]>,
     /// Reused buffer that received datagrams are copied into and split into owned slices.
@@ -892,7 +940,7 @@ impl RecvState {
                 sender,
                 close: None,
             },
-            incoming: VecDeque::new(),
+            incoming: Vec::new(),
             recv_buf: recv_buf.into(),
             datagrams: BytesMut::with_capacity(datagram_capacity),
             recv_limiter: WorkLimiter::new(RECV_TIME_BOUND),
@@ -953,7 +1001,7 @@ impl RecvState {
                             ) {
                                 Some(DatagramEvent::NewConnection(incoming)) => {
                                     if self.connections.close.is_none() {
-                                        self.incoming.push_back(incoming);
+                                        self.incoming.push(incoming);
                                     } else {
                                         let transmit =
                                             endpoint.refuse(incoming, &mut response_buffer);
