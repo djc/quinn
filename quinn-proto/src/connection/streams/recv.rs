@@ -116,17 +116,18 @@ impl Recv {
     /// `false` the new window should only be transmitted if a previous transmission
     /// had failed.
     pub(super) fn max_stream_data(&mut self) -> (u64, ShouldTransmit) {
-        let max_stream_data = self.assembler.bytes_read() + self.receive_window;
+        let max_stream_data =
+            (self.assembler.bytes_read() + self.receive_window).max(self.sent_max_stream_data);
 
         // Only announce a window update if it's significant enough
         // to make it worthwhile sending a MAX_STREAM_DATA frame.
-        // We use here a fraction of the configured stream receive window to make
+        // We use here a fraction of the stream's receive window to make
         // the decision, and accommodate for streams using bigger windows requiring
         // less updates. A fixed size would also work - but it would need to be
         // smaller than `stream_receive_window` in order to make sure the stream
         // does not get stuck.
         let diff = max_stream_data - self.sent_max_stream_data;
-        let transmit = self.can_send_flow_control() && diff >= (self.receive_window / 8);
+        let transmit = self.can_send_flow_control() && diff >= (self.receive_window / 8).max(1);
         (max_stream_data, ShouldTransmit(transmit))
     }
 
@@ -139,6 +140,11 @@ impl Recv {
         if sent_value > self.sent_max_stream_data {
             self.sent_max_stream_data = sent_value;
         }
+    }
+
+    pub(super) fn set_window(&mut self, window: u64) -> ShouldTransmit {
+        self.receive_window = window;
+        self.max_stream_data().1
     }
 
     /// Whether the total amount of data that the peer will send on this stream is unknown
