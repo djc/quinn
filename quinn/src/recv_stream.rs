@@ -283,6 +283,17 @@ impl RecvStream {
         Ok(())
     }
 
+    /// See [`proto::RecvStream::set_window()`]
+    pub fn set_window(&mut self, window: VarInt) -> Result<(), ClosedStream> {
+        let mut conn = self.conn.state.lock("RecvStream::set_window");
+        if self.is_0rtt && conn.check_0rtt().is_err() {
+            return Ok(());
+        }
+        conn.inner.recv_stream(self.stream).set_window(window)?;
+        conn.wake();
+        Ok(())
+    }
+
     /// Check if this stream has been opened during 0-RTT.
     ///
     /// In which case any non-idempotent request should be considered dangerous at the application
