@@ -225,7 +225,7 @@ pub(crate) trait CMsgHdr {
 }
 
 #[cfg(unix)]
-pub(crate) const LEN: usize = 96;
+pub(crate) const LEN: usize = 128;
 
 #[cfg(all(test, unix))]
 mod tests {
