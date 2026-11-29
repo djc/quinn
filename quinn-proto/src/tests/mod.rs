@@ -2931,6 +2931,58 @@ fn congested_tail_loss() {
     pair.client_send(client_ch, s).write(&[42; 1024]).unwrap();
 }
 
+// A tail-loss probe carries the stream data of the oldest unacknowledged packet
+#[test]
+fn tail_loss_probe_retransmits_stream_data() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (client_ch, server_ch) = pair.connect();
+    // Keep IMMEDIATE_ACK out of the probe so that a PING is the only fallback frame.
+    pair.client_conn_mut(client_ch).disable_peer_ack_frequency();
+
+    const MSG: &[u8] = b"hello";
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    pair.client_send(client_ch, s).write(MSG).unwrap();
+    pair.drive_client();
+    let ping_count = pair.client_conn_mut(client_ch).stats().frame_tx.ping;
+    let stream_count = pair.client_conn_mut(client_ch).stats().frame_tx.stream;
+    let stream_rx = pair.server_conn_mut(server_ch).stats().frame_rx.stream;
+
+    // Lose the only packet that carries the data.
+    assert!(!pair.server.inbound.is_empty());
+    pair.server.inbound.clear();
+
+    // Advance to the PTO, then send both probes and deliver them.
+    pair.step();
+    pair.drive_client();
+    pair.drive_server();
+
+    // The probes themselves carried the data: the server has it before any ACK went back.
+    // With nothing else in flight, the second probe repeats what the first one sent.
+    assert_eq!(
+        pair.server_conn_mut(server_ch).stats().frame_rx.stream,
+        stream_rx + 2
+    );
+    assert_eq!(
+        pair.client_conn_mut(client_ch).stats().frame_tx.ping,
+        ping_count
+    );
+
+    // Declaring the original packet lost afterwards does not send the data again.
+    pair.drive();
+    let client_stats = pair.client_conn_mut(client_ch).stats();
+    assert_eq!(client_stats.frame_tx.stream, stream_count + 2);
+    assert_eq!(client_stats.frame_tx.ping, ping_count);
+
+    let mut recv = pair.server_recv(server_ch, s);
+    let mut chunks = recv.read(false).unwrap();
+    assert_matches!(
+        chunks.next(usize::MAX),
+        Ok(Some(chunk)) if chunk.offset == 0 && chunk.bytes == MSG
+    );
+    let _ = chunks.finalize();
+}
+
 // Send a tail-loss probe when GSO segment_size is less than INITIAL_MTU
 #[test]
 fn tail_loss_small_segment_size() {
@@ -3812,28 +3864,33 @@ fn blackhole_after_mtu_change_repairs_itself() {
     // Back to the base MTU
     pair.mtu = 1200;
 
-    // The payload will be sent in a single packet, because the detected MTU was 1444, but it will
-    // be dropped because the link no longer supports that packet size!
-    let payload = vec![42; 1300];
-    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
-    pair.client_send(client_ch, s).write(&payload).unwrap();
-    let out_of_bounds = pair.drive_bounded();
+    // Each payload will be sent in a single packet, because the detected MTU was 1444, but it will
+    // be dropped because the link no longer supports that packet size! The loss probes are
+    // clamped to the minimum MTU and carry the lost data, so each payload arrives after one PTO,
+    // and the black hole is detected once enough full-size packets have been lost.
+    for _ in 0..4 {
+        let payload = vec![42; 1300];
+        let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+        pair.client_send(client_ch, s).write(&payload).unwrap();
+        let out_of_bounds = pair.drive_bounded();
 
-    if out_of_bounds {
-        panic!("Connections never reached an idle state");
+        if out_of_bounds {
+            panic!("Connections never reached an idle state");
+        }
+
+        let recv = pair.server_recv(server_ch, s);
+        let buf = stream_chunks(recv);
+
+        // The whole packet arrived in the end
+        assert_eq!(buf.len(), 1300);
     }
-
-    let recv = pair.server_recv(server_ch, s);
-    let buf = stream_chunks(recv);
-
-    // The whole packet arrived in the end
-    assert_eq!(buf.len(), 1300);
 
     // Sanity checks (black hole detected after 3 lost packets)
     let client_stats = pair.client_conn_mut(client_ch).stats();
     assert!(client_stats.path.lost_packets >= 3);
     assert!(client_stats.path.congestion_events >= 3);
     assert_eq!(client_stats.path.black_holes_detected, 1);
+    assert_eq!(pair.client_conn_mut(client_ch).path_mtu(), 1200);
 }
 
 #[test]

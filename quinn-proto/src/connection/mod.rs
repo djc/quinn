@@ -490,7 +490,7 @@ impl Connection {
         // If we need to send a probe, make sure we have something to send.
         for space in SpaceId::iter() {
             if space != SpaceId::Data {
-                self.spaces[space].maybe_queue_probe(false, false, &self.streams);
+                self.spaces[space].maybe_queue_probe(false, false, &mut self.streams);
                 continue;
             }
 
@@ -505,7 +505,7 @@ impl Connection {
             self.spaces[space].maybe_queue_probe(
                 request_immediate_ack,
                 has_ack_eliciting_data,
-                &self.streams,
+                &mut self.streams,
             );
         }
 
