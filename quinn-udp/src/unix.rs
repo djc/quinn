@@ -68,6 +68,13 @@ impl UdpSocketState {
             cmsg_platform_space +=
                 unsafe { libc::CMSG_SPACE(size_of::<libc::in6_pktinfo>() as _) as usize };
         }
+        if cfg!(any(target_os = "linux", target_os = "android")) {
+            // Account for the `UDP_GRO` segment size and the `SCM_TIMESTAMPNS` receive timestamp
+            cmsg_platform_space += unsafe {
+                libc::CMSG_SPACE(size_of::<libc::c_int>() as _)
+                    + libc::CMSG_SPACE(size_of::<libc::timespec>() as _)
+            } as usize;
+        }
 
         assert!(
             cmsg::LEN
