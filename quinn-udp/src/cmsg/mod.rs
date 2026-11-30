@@ -147,15 +147,21 @@ pub(crate) struct CMsg<'a, C: CMsgHdr> {
 impl<C: CMsgHdr> CMsg<'_, C> {
     /// Reads the payload of this control message
     ///
+    /// Returns `None` if the control message is too short to hold a `T`, which happens when the
+    /// control buffer ran out of space and the kernel truncated the message.
+    ///
     /// # Safety
     ///
-    /// The control message must contain a payload of type `T`
-    pub(crate) unsafe fn decode<T: Copy>(&self) -> T {
+    /// Unless truncated, the control message must contain a payload of type `T`
+    pub(crate) unsafe fn decode<T: Copy>(&self) -> Option<T> {
+        if self.len() < C::cmsg_len(size_of::<T>()) {
+            return None;
+        }
         debug_assert_eq!(self.len(), C::cmsg_len(size_of::<T>()));
         // The payload is only aligned for `C`, which on musl is less strict than payloads such as
         // `libc::timespec`, so it cannot be read through an aligned `ptr::read`.
         // SAFETY: caller guarantees that the payload is a readable, initialized value of type `T`
-        unsafe { ptr::read_unaligned(self.data().cast::<T>()) }
+        Some(unsafe { ptr::read_unaligned(self.data().cast::<T>()) })
     }
 
     /// Returns a pointer to the payload of this control message
@@ -254,16 +260,33 @@ mod tests {
         let mut iter = unsafe { Iter::new(&hdr) };
         let cmsg = iter.next().unwrap();
         assert_eq!((cmsg.cmsg_level, cmsg.cmsg_type), (1, 2));
-        assert_eq!(unsafe { cmsg.decode::<u32>() }, 0x1234_5678);
+        assert_eq!(unsafe { cmsg.decode::<u32>() }, Some(0x1234_5678));
 
         let cmsg = iter.next().unwrap();
         assert_eq!((cmsg.cmsg_level, cmsg.cmsg_type), (3, 4));
-        assert_eq!(unsafe { cmsg.decode::<[u8; 5]>() }, [0xab; 5]);
+        assert_eq!(unsafe { cmsg.decode::<[u8; 5]>() }, Some([0xab; 5]));
 
         let cmsg = iter.next().unwrap();
         assert_eq!((cmsg.cmsg_level, cmsg.cmsg_type), (5, 6));
-        assert_eq!(unsafe { cmsg.decode::<u16>() }, 0x0102);
+        assert_eq!(unsafe { cmsg.decode::<u16>() }, Some(0x0102));
 
         assert!(iter.next().is_none());
+    }
+
+    /// A control message too short for the requested type is not decoded
+    #[test]
+    fn decode_truncated() {
+        let mut buf = Aligned([0u8; LEN]);
+        let mut hdr = unsafe { mem::zeroed::<libc::msghdr>() };
+        hdr.msg_control = buf.0.as_mut_ptr() as _;
+        hdr.msg_controllen = LEN as _;
+
+        let mut encoder = unsafe { Encoder::new(&mut hdr) };
+        encoder.push(1, 2, 0x0102u16);
+        encoder.finish();
+
+        let cmsg = unsafe { Iter::new(&hdr) }.next().unwrap();
+        assert_eq!(unsafe { cmsg.decode::<u32>() }, None);
+        assert_eq!(unsafe { cmsg.decode::<u16>() }, Some(0x0102));
     }
 }
