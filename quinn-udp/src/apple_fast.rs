@@ -1,6 +1,6 @@
 use std::{
     io::{self, IoSliceMut},
-    mem::{self, MaybeUninit},
+    mem,
     net::IpAddr,
     os::fd::AsRawFd,
 };
@@ -152,7 +152,9 @@ pub(crate) fn recv_via_recvmsg_x(
     bufs: &mut [IoSliceMut<'_>],
     meta: &mut [RecvMeta],
 ) -> io::Result<usize> {
-    let mut names = [MaybeUninit::<libc::sockaddr_storage>::uninit(); BATCH_SIZE];
+    // SAFETY: an all-zero `sockaddr_storage` is a valid value. The kernel only writes the
+    // address's own length, so the storage must be initialized up front.
+    let mut names = [unsafe { mem::zeroed::<libc::sockaddr_storage>() }; BATCH_SIZE];
     // MacOS 10.15 `recvmsg_x` does not override the `msghdr_x`
     // `msg_controllen`. Thus, after the call to `recvmsg_x`, one does not know
     // which control messages have been written to. To prevent reading
@@ -180,11 +182,11 @@ pub(crate) fn recv_via_recvmsg_x(
 /// Prepares an `msghdr_x` for receiving with `recvmsg_x`
 fn prepare_recv_x(
     buf: &mut IoSliceMut<'_>,
-    name: &mut MaybeUninit<libc::sockaddr_storage>,
+    name: &mut libc::sockaddr_storage,
     ctrl: &mut cmsg::Aligned<[u8; cmsg::LEN]>,
     hdr: &mut msghdr_x,
 ) {
-    hdr.msg_name = name.as_mut_ptr() as _;
+    hdr.msg_name = name as *mut _ as _;
     hdr.msg_namelen = size_of::<libc::sockaddr_storage>() as _;
     hdr.msg_iov = buf as *mut IoSliceMut<'_> as *mut libc::iovec;
     hdr.msg_iovlen = 1;
