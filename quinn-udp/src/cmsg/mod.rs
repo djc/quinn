@@ -1,3 +1,5 @@
+#[cfg(unix)]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     ffi::{c_int, c_uchar},
     marker::PhantomData,
@@ -228,6 +230,19 @@ pub(crate) trait CMsgHdr {
     fn set(&mut self, level: c_int, ty: c_int, len: usize);
 
     fn len(&self) -> usize;
+}
+
+/// Logs a warning the first time the kernel reports truncated control messages on receive
+///
+/// Control messages that exceed the control buffer are dropped along with the metadata they carry.
+#[cfg(unix)]
+pub(crate) fn log_truncation() {
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+    if !LOGGED.swap(true, Ordering::Relaxed) {
+        crate::log::warn!(
+            "received truncated control messages: metadata such as ECN may be missing"
+        );
+    }
 }
 
 #[cfg(unix)]
