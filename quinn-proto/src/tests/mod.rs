@@ -3264,6 +3264,29 @@ fn datagram_recv_buffer_overflow() {
 }
 
 #[test]
+fn datagram_receive_buffer_size() {
+    let _guard = subscribe();
+    const WINDOW: usize = 1234;
+    let server = ServerConfig {
+        transport: Arc::new(TransportConfig {
+            datagram_receive_buffer_size: Some(WINDOW),
+            ..TransportConfig::default()
+        }),
+        ..server_config()
+    };
+    let mut pair = Pair::new(Default::default(), server);
+    let (client_ch, server_ch) = pair.connect();
+    assert_eq!(
+        pair.server_datagrams(server_ch).receive_buffer_size(),
+        Some(WINDOW)
+    );
+    assert_eq!(
+        pair.client_datagrams(client_ch).receive_buffer_size(),
+        TransportConfig::default().datagram_receive_buffer_size
+    );
+}
+
+#[test]
 fn datagram_larger_than_send_buffer_is_too_large() {
     let _guard = subscribe();
     let mut pair = Pair::default();
@@ -3299,6 +3322,7 @@ fn datagram_unsupported() {
     let (client_ch, server_ch) = pair.connect();
     assert_matches!(pair.server_conn_mut(server_ch).poll(), None);
     assert_matches!(pair.client_datagrams(client_ch).max_size(), None);
+    assert_matches!(pair.server_datagrams(server_ch).receive_buffer_size(), None);
 
     match pair.client_datagrams(client_ch).send(Bytes::new(), true) {
         Err(SendDatagramError::UnsupportedByPeer) => {}
