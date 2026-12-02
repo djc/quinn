@@ -108,16 +108,6 @@ impl Datagrams<'_> {
             .saturating_sub(self.conn.datagrams.outgoing.payload_bytes)
             .saturating_sub(size_of::<Datagram>())
     }
-
-    /// Size of the incoming datagram buffer
-    ///
-    /// Once received datagrams which haven't been [`recv`](Self::recv)ed yet would exceed this
-    /// many bytes, including a fixed per-datagram bookkeeping overhead, the oldest are dropped.
-    ///
-    /// Returns `None` if datagrams are disabled locally.
-    pub fn receive_buffer_size(&self) -> Option<usize> {
-        self.conn.config.datagram_receive_buffer_size
-    }
 }
 
 #[derive(Default)]

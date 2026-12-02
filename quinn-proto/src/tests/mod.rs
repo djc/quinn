@@ -3233,6 +3233,12 @@ fn datagram_recv_buffer_overflow() {
         pair.client_conn_mut(client_ch).datagrams().max_size(),
         Some(WINDOW - Datagram::SIZE_BOUND)
     );
+    assert_eq!(
+        pair.server_conn_mut(server_ch)
+            .transport_config()
+            .get_datagram_receive_buffer_size(),
+        Some(WINDOW)
+    );
 
     const DATA1: &[u8] = &[0xAB; (PAYLOAD_WINDOW / 3) + 1];
     const DATA2: &[u8] = &[0xBC; (PAYLOAD_WINDOW / 3) + 1];
@@ -3261,29 +3267,6 @@ fn datagram_recv_buffer_overflow() {
     pair.drive();
     assert_eq!(pair.server_datagrams(server_ch).recv().unwrap(), DATA1);
     assert_matches!(pair.server_datagrams(server_ch).recv(), None);
-}
-
-#[test]
-fn datagram_receive_buffer_size() {
-    let _guard = subscribe();
-    const WINDOW: usize = 1234;
-    let server = ServerConfig {
-        transport: Arc::new(TransportConfig {
-            datagram_receive_buffer_size: Some(WINDOW),
-            ..TransportConfig::default()
-        }),
-        ..server_config()
-    };
-    let mut pair = Pair::new(Default::default(), server);
-    let (client_ch, server_ch) = pair.connect();
-    assert_eq!(
-        pair.server_datagrams(server_ch).receive_buffer_size(),
-        Some(WINDOW)
-    );
-    assert_eq!(
-        pair.client_datagrams(client_ch).receive_buffer_size(),
-        TransportConfig::default().datagram_receive_buffer_size
-    );
 }
 
 #[test]
@@ -3322,7 +3305,12 @@ fn datagram_unsupported() {
     let (client_ch, server_ch) = pair.connect();
     assert_matches!(pair.server_conn_mut(server_ch).poll(), None);
     assert_matches!(pair.client_datagrams(client_ch).max_size(), None);
-    assert_matches!(pair.server_datagrams(server_ch).receive_buffer_size(), None);
+    assert_matches!(
+        pair.server_conn_mut(server_ch)
+            .transport_config()
+            .get_datagram_receive_buffer_size(),
+        None
+    );
 
     match pair.client_datagrams(client_ch).send(Bytes::new(), true) {
         Err(SendDatagramError::UnsupportedByPeer) => {}
