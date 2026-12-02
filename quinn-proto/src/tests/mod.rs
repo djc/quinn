@@ -827,6 +827,67 @@ fn congestion() {
 }
 
 #[test]
+fn cubic_idle_before_ack_of_resumed_burst() {
+    let _guard = subscribe();
+
+    fn resumed_window(idle: Duration) -> u64 {
+        let mut transport = TransportConfig::default();
+        transport
+            .mtu_discovery_config(None)
+            .deterministic_packet_numbers(true)
+            .initial_rtt(Duration::from_millis(4))
+            .congestion_controller_factory(Arc::new(congestion::CubicConfig::default()));
+        let transport = Arc::new(transport);
+        let mut client_config = client_config();
+        client_config.transport_config(transport.clone());
+        let mut server_config = server_config();
+        server_config.transport_config(transport);
+        let mut pair = Pair::new(Default::default(), server_config);
+        pair.latency = Duration::from_millis(2);
+        let (client, _) = pair.connect_with(client_config);
+        pair.drive();
+
+        // Start a congestion avoidance epoch using an ECN-marked packet.
+        pair.client_conn_mut(client).ping();
+        pair.congestion_experienced = true;
+        pair.drive_client();
+        pair.congestion_experienced = false;
+        pair.drive();
+        let conn = pair.client_conn_mut(client);
+        assert_eq!(conn.stats().path.congestion_events, 1);
+        assert_eq!(conn.bytes_in_flight(), 0);
+        let initial_window = conn.congestion_state().window();
+
+        pair.time += idle;
+        pair.client_conn_mut(client).ping();
+        pair.drive_client();
+        let limited_flight = pair.client_conn_mut(client).bytes_in_flight();
+        assert!(limited_flight > 0);
+
+        // Queue a congestion-limited burst before the earlier packet's ACK can arrive.
+        pair.time += Duration::from_millis(1);
+        let stream = pair.client_streams(client).open(Dir::Uni).unwrap();
+        let data = vec![42; 4 * initial_window as usize];
+        assert_eq!(
+            pair.client_send(client, stream).write(&data),
+            Ok(data.len())
+        );
+        pair.drive_client();
+        let conn = pair.client_conn_mut(client);
+        assert!(conn.bytes_in_flight() > limited_flight);
+        assert!(conn.congestion_window() < u64::from(conn.current_mtu()));
+
+        pair.drive();
+        pair.client_conn_mut(client).congestion_state().window()
+    }
+
+    assert_eq!(
+        resumed_window(Duration::from_secs(10)),
+        resumed_window(Duration::ZERO)
+    );
+}
+
+#[test]
 fn full_initial_window() {
     let _guard = subscribe();
 

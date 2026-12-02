@@ -19,6 +19,13 @@ pub trait Controller: Send + Sync {
     #[allow(unused_variables)]
     fn on_sent(&mut self, now: Instant, bytes: u64, last_packet_number: u64) {}
 
+    /// The sender evaluated whether it was application-limited or idle.
+    ///
+    /// `app_limited` is true when the path has no bytes in flight, or when the sender
+    /// has room in the congestion window but has run out of data to send.
+    #[allow(unused_variables)]
+    fn on_app_limited(&mut self, now: Instant, app_limited: bool) {}
+
     /// Packet deliveries were confirmed
     ///
     /// `app_limited` indicates whether the connection was blocked on outgoing

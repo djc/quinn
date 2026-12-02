@@ -114,7 +114,8 @@ impl PathData {
         generation: u64,
         now: Instant,
     ) -> Self {
-        let congestion = prev.congestion.clone_box();
+        let mut congestion = prev.congestion.clone_box();
+        congestion.on_app_limited(now, true);
         let smoothed_rtt = prev.rtt.get();
         Self {
             remote,
@@ -175,22 +176,26 @@ impl PathData {
 
     /// Account for transmission of `packet` with number `pn` in `space`
     pub(super) fn sent(&mut self, pn: u64, packet: SentPacket, space: &mut PacketSpace) {
+        let now = packet.time_sent;
         self.in_flight.insert(&packet);
         if self.first_packet.is_none() {
             self.first_packet = Some(pn);
         }
         if let Some(forgotten) = space.sent(pn, packet) {
-            self.remove_in_flight(&forgotten);
+            self.remove_in_flight(now, &forgotten);
         }
     }
 
     /// Remove `packet` with number `pn` from this path's congestion control counters, or return
     /// `false` if `pn` was sent before this path was established.
-    pub(super) fn remove_in_flight(&mut self, packet: &SentPacket) -> bool {
+    pub(super) fn remove_in_flight(&mut self, now: Instant, packet: &SentPacket) -> bool {
         if packet.path_generation != self.generation {
             return false;
         }
         self.in_flight.remove(packet);
+        if packet.size != 0 && self.in_flight.bytes == 0 {
+            self.congestion.on_app_limited(now, true);
+        }
         true
     }
 
