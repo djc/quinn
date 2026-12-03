@@ -68,7 +68,7 @@ pub use proto::{
 };
 #[cfg(feature = "qlog")]
 pub use proto::{QlogConfig, QlogStream};
-#[cfg(feature = "rustls-aws-lc-rs")]
+#[cfg(feature = "rustls")]
 pub use rustls;
 pub use udp;
 

@@ -4327,13 +4327,17 @@ fn negotiate_max_idle_timeout(x: Option<VarInt>, y: Option<VarInt>) -> Option<Du
 mod tests {
     use super::*;
 
-    #[cfg(feature = "rustls-aws-lc-rs")]
+    #[cfg(all(feature = "rustls", any(feature = "aws-lc-rs", feature = "ring")))]
     #[test]
     fn large_initial_token_leaves_room_for_close() {
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let mut roots = rustls::RootCertStore::empty();
         roots.add(cert.cert.der().clone()).unwrap();
-        let config = crate::ClientConfig::with_root_certificates(Arc::new(roots)).unwrap();
+        let config = crate::ClientConfig::with_root_certificates(
+            Arc::new(roots),
+            crate::tests::test_provider(),
+        )
+        .unwrap();
         // With 40 bytes of header overhead, a 16-byte tag, and a 35-byte ACK,
         // a 1084-byte token leaves exactly ConnectionClose::SIZE_BOUND bytes.
         for (token_len, ack_fits) in [

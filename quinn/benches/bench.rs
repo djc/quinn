@@ -82,8 +82,10 @@ impl Context {
         let key = PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
         let cert = CertificateDer::from(cert.cert);
 
+        let provider = Arc::new(rustls_aws_lc_rs::DEFAULT_PROVIDER);
         let mut server_config =
-            quinn::ServerConfig::with_single_cert(vec![cert.clone()], key.into()).unwrap();
+            quinn::ServerConfig::with_single_cert(vec![cert.clone()], key.into(), provider.clone())
+                .unwrap();
         let transport_config = Arc::get_mut(&mut server_config.transport).unwrap();
         transport_config.max_concurrent_uni_streams(1024_u16.into());
 
@@ -92,7 +94,8 @@ impl Context {
 
         Self {
             server_config,
-            client_config: quinn::ClientConfig::with_root_certificates(Arc::new(roots)).unwrap(),
+            client_config: quinn::ClientConfig::with_root_certificates(Arc::new(roots), provider)
+                .unwrap(),
         }
     }
 

@@ -30,7 +30,7 @@ bytes = { workspace = true }
 clap = { workspace = true }
 console-subscriber = { version = "0.5.0", features = ["parking_lot"], optional = true }
 hdrhistogram = { workspace = true }
-quinn = { path = "../quinn" }
+quinn = { path = "../quinn", features = ["rustls", "ring", "runtime-tokio"] }
 quinn-proto = { path = "../quinn-proto" }
 rcgen = { workspace = true }
 rustls = { workspace = true }

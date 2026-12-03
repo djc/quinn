@@ -15,9 +15,9 @@ use rand::Rng;
 use ring::hmac;
 use rustls::{
     RootCertStore,
-    crypto::{Identity, VerifiedIdentity, kx::NamedGroup},
+    crypto::{CipherSuite, CryptoProvider, Identity, VerifiedIdentity, kx::NamedGroup},
     enums::{ApplicationProtocol, ProtocolVersion},
-    error::AlertDescription,
+    error::{AlertDescription, ApiMisuse},
     pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
     server::WebPkiClientVerifier,
 };
@@ -45,6 +45,39 @@ use wasm_bindgen_test::wasm_bindgen_test as test;
 // Unfortunately it's either-or: Enable this and you can run in the browser, disable to run in nodejs.
 // #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 // wasm_bindgen_test::wasm_bindgen_test_configure!(run_in_browser);
+
+pub(crate) fn test_provider() -> Arc<CryptoProvider> {
+    Arc::new(rustls_aws_lc_rs::DEFAULT_PROVIDER)
+}
+
+#[test]
+fn convenience_configs_reject_provider_without_initial_suite() {
+    let mut provider = (*test_provider()).clone();
+    provider
+        .tls13_cipher_suites
+        .to_mut()
+        .retain(|suite| suite.common.suite != CipherSuite::TLS13_AES_128_GCM_SHA256);
+    assert!(!provider.tls13_cipher_suites.is_empty());
+    let provider = Arc::new(provider);
+
+    let cert = CERTIFIED_KEY.cert.der().clone();
+    let key = PrivatePkcs8KeyDer::from(CERTIFIED_KEY.signing_key.serialize_der()).into();
+    let mut roots = RootCertStore::empty();
+    roots.add(cert.clone()).unwrap();
+
+    assert_matches!(
+        ClientConfig::with_root_certificates(Arc::new(roots), provider.clone()),
+        Err(crypto::rustls::ClientConfigError::Tls(
+            rustls::Error::ApiMisuse(ApiMisuse::NoQuicInitialCipherSuite)
+        ))
+    );
+    assert_matches!(
+        ServerConfig::with_single_cert(vec![cert], key, provider),
+        Err(rustls::Error::ApiMisuse(
+            ApiMisuse::NoQuicInitialCipherSuite
+        ))
+    );
+}
 
 #[test]
 fn pending_incoming_survives_server_config_change() {
@@ -845,7 +878,7 @@ fn reject_missing_client_cert() {
     let key = PrivatePkcs8KeyDer::from(CERTIFIED_KEY.signing_key.serialize_der());
     let cert = CERTIFIED_KEY.cert.der().clone();
 
-    let provider = crypto::rustls::configured_provider();
+    let provider = test_provider();
     let config = rustls::ServerConfig::builder(provider.clone())
         .with_client_cert_verifier(Arc::new(
             WebPkiClientVerifier::builder(Arc::new(store), &provider)
@@ -1496,7 +1529,7 @@ fn alpn_after_hello_retry() {
     let _guard = subscribe();
     const ALPN: &[u8] = b"foo";
     // The client initially shares P-256, so a P-384-only server sends HelloRetryRequest.
-    let provider = crypto::rustls::configured_provider();
+    let provider = test_provider();
     let group = |name| {
         provider
             .kx_groups
@@ -1507,23 +1540,19 @@ fn alpn_after_hello_retry() {
     };
     let p256 = group(NamedGroup::secp256r1);
     let p384 = group(NamedGroup::secp384r1);
-    let server_provider = Arc::new(rustls::crypto::CryptoProvider {
+    let server_provider = Arc::new(CryptoProvider {
         kx_groups: vec![p384].into(),
         ..(*provider).clone()
     });
-    let client_provider = Arc::new(rustls::crypto::CryptoProvider {
+    let client_provider = Arc::new(CryptoProvider {
         kx_groups: vec![p256, p384].into(),
         ..(*provider).clone()
     });
 
     let key = PrivatePkcs8KeyDer::from(CERTIFIED_KEY.signing_key.serialize_der());
     let cert = CERTIFIED_KEY.cert.der().clone();
-    let mut crypto = QuicServerConfig::inner_with_provider(
-        vec![cert],
-        PrivateKeyDer::from(key),
-        server_provider,
-    )
-    .unwrap();
+    let mut crypto =
+        QuicServerConfig::inner(vec![cert], PrivateKeyDer::from(key), server_provider).unwrap();
     crypto.alpn_protocols = vec![ApplicationProtocol::from(ALPN)];
     let server_config =
         ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(crypto).unwrap()));

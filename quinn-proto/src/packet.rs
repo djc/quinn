@@ -935,17 +935,15 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "rustls-aws-lc-rs")]
+    #[cfg(all(feature = "rustls", any(feature = "aws-lc-rs", feature = "ring")))]
     #[test]
     fn header_encoding() {
         use crate::Side;
-        use crate::crypto::rustls::{
-            configured_provider, initial_keys, initial_suite_from_provider,
-        };
+        use crate::crypto::rustls::{initial_keys, initial_suite_from_provider};
         use rustls::quic::Version;
 
         let dcid = ConnectionId::new(&hex!("06b858ec6f80452b"));
-        let provider = configured_provider();
+        let provider = crate::tests::test_provider();
 
         let suite = initial_suite_from_provider(&provider).unwrap();
         let client = initial_keys(Version::V1, dcid, Side::Client, &suite);

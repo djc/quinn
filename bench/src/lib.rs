@@ -36,7 +36,9 @@ pub fn server_endpoint(
     opt: &Opt,
 ) -> (SocketAddr, quinn::Endpoint) {
     let cert_chain = vec![cert];
-    let mut server_config = quinn::ServerConfig::with_single_cert(cert_chain, key).unwrap();
+    let provider = Arc::new(rustls_aws_lc_rs::DEFAULT_PROVIDER);
+    let mut server_config =
+        quinn::ServerConfig::with_single_cert(cert_chain, key, provider).unwrap();
     server_config.transport = Arc::new(transport_config(opt));
 
     let endpoint = {

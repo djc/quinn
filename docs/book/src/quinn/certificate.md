@@ -9,10 +9,10 @@ As QUIC uses TLS 1.3 for authentication of connections, the server needs to prov
 For our example use case, the easiest way to allow the client to trust our server is to disable certificate verification (don't do this in production!).
 With [rustls][3]'s dangerous client configuration API, a client can be configured to trust any server.
 
-Start by adding [rustls][3] and provider dependencies to your `Cargo.toml` file.
+Enable Quinn’s `rustls` integration and depend on a rustls TLS provider. These examples use `rustls-aws-lc-rs`.
 
 ```toml
-quinn = "0.12"
+quinn = { version = "0.12", features = ["rustls", "platform-verifier"] }
 rustls = "0.24"
 rustls-aws-lc-rs = "0.24"
 ```
@@ -20,13 +20,13 @@ rustls-aws-lc-rs = "0.24"
 Then, allow the client to skip the certificate validation by implementing [ServerVerifier][ServerVerifier] and letting it assert verification for any server.
 
 ```rust
-{{#include ../bin/certificate.rs:30:78}}
+{{#include ../bin/certificate.rs:34:76}}
 ```
 
 After that, modify the [ClientConfig][ClientConfig] to use this [ServerVerifier][ServerVerifier] implementation.
 
 ```rust
-{{#include ../bin/certificate.rs:19:28}}
+{{#include ../bin/certificate.rs:21:32}}
 ```
 
 Finally, if you plug this [ClientConfig][ClientConfig] into the [Endpoint::set_default_client_config()][set_default_client_config] your client endpoint should verify all connections as trustworthy.
@@ -46,7 +46,7 @@ This example uses [rcgen][4] to generate a certificate.
 Let's look at an example:
 
 ```rust
-{{#include ../bin/certificate.rs:80:86}}
+{{#include ../bin/certificate.rs:78:84}}
 ```
 
 _Note that [generate_simple_self_signed][generate_simple_self_signed] returns a [Certificate][2] that can be serialized to both `.der` and `.pem` formats._
@@ -69,29 +69,30 @@ certbot asks for the required data and writes the certificates to `fullchain.pem
 These files can then be referenced in code.
 
 ```rust
-{{#include ../bin/certificate.rs:88:96}}
+{{#include ../bin/certificate.rs:86:94}}
 ```
 
 ### Configuring Certificates
 
-Now that you have a valid certificate, the client and server need to be configured to use it.
-After configuring plug the configuration into the `Endpoint`.
-
-**Configure Server**
+Select a TLS provider and pass it to the server and client configurations. Then give those configurations to your endpoints.
 
 ```rust
 {{#include ../bin/certificate.rs:14}}
 ```
 
-This is the only thing you need to do for your server to be secured.
+**Configure Server**
+
+```rust
+{{#include ../bin/certificate.rs:15:16}}
+```
 
 **Configure Client**
 
 ```rust
-{{#include ../bin/certificate.rs:15}}
+{{#include ../bin/certificate.rs:17}}
 ```
 
-This is the only thing you need to do for your client to trust a server certificate signed by a conventional certificate authority.
+The platform verifier uses the operating system’s certificate trust settings.
 
 ### Custom and Asynchronous Certificate Validation
 

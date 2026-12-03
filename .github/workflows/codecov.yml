@@ -15,19 +15,21 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: taiki-e/install-action@cargo-llvm-cov
       - shell: bash
-        # Run llvm-cov _without_ the "aws-lc-rs-fips" or "rustls-aws-lc-rs-fips" features, since
-        # they have complex build requirements:
+        # Run llvm-cov without "aws-lc-rs-fips" because it has complex build requirements:
         #     https://github.com/aws/aws-lc/blob/3263ce2a553e4e917217fb487f8c6f488fcb1866/BUILDING.md#build-prerequisites
         #
+        # The private post-quantum tests run in the main CI workflow.
+        # The tokio-console feature requires separate compiler flags.
         # This list of features was determined using:
         #     cargo metadata --format-version 1 --no-deps \
         #       | jq -r ' .packages[].features | keys[]' \
         #       | sort -u \
-        #       | grep -vFx -e 'default' -e 'aws-lc-rs-fips' -e 'rustls-aws-lc-rs-fips' \
+        #       | grep -v '^__' \
+        #       | grep -vFx -e 'default' -e 'aws-lc-rs-fips' -e 'tokio-console' -e 'console-subscriber' \
         #       | paste -sd ',' -
         run: |
           cargo llvm-cov \
-            --features="arbitrary,aws-lc-rs,bloom,log,fast-apple-datapath,futures-io,json-output,lock_tracking,tracing-log,platform-verifier,qlog,ring,runtime-smol,runtime-tokio,rustls,rustls-aws-lc-rs,rustls-log,serde,serde_json,tracing" \
+            --features="arbitrary,aws-lc-rs,bloom,log,fast-apple-datapath,futures-io,json-output,lock_tracking,tracing-log,platform-verifier,qlog,ring,runtime-smol,runtime-tokio,rustls,rustls-log,serde,serde_json,tracing" \
             --workspace --lcov --output-path lcov.info
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v7

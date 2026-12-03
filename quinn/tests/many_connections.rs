@@ -1,4 +1,8 @@
-#![cfg(feature = "rustls-aws-lc-rs")]
+#![cfg(all(
+    feature = "rustls",
+    any(feature = "ring", feature = "aws-lc-rs"),
+    feature = "runtime-tokio",
+))]
 use std::{
     convert::TryInto,
     net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -133,7 +137,8 @@ fn configure_connector(node_cert: CertificateDer<'static>) -> quinn::ClientConfi
     let mut transport_config = TransportConfig::default();
     transport_config.max_idle_timeout(Some(Duration::from_secs(20).try_into().unwrap()));
 
-    let mut peer_cfg = quinn::ClientConfig::with_root_certificates(Arc::new(roots)).unwrap();
+    let mut peer_cfg =
+        quinn::ClientConfig::with_root_certificates(Arc::new(roots), test_provider()).unwrap();
     peer_cfg.transport_config(Arc::new(transport_config));
     peer_cfg
 }
@@ -141,8 +146,12 @@ fn configure_connector(node_cert: CertificateDer<'static>) -> quinn::ClientConfi
 /// Builds listener configuration along with its certificate.
 fn configure_listener() -> (quinn::ServerConfig, CertificateDer<'static>) {
     let (our_cert, our_priv_key) = gen_cert();
-    let mut our_cfg =
-        quinn::ServerConfig::with_single_cert(vec![our_cert.clone()], our_priv_key.into()).unwrap();
+    let mut our_cfg = quinn::ServerConfig::with_single_cert(
+        vec![our_cert.clone()],
+        our_priv_key.into(),
+        test_provider(),
+    )
+    .unwrap();
 
     let transport_config = Arc::get_mut(&mut our_cfg.transport).unwrap();
     transport_config.max_idle_timeout(Some(Duration::from_secs(20).try_into().unwrap()));
@@ -184,4 +193,8 @@ fn random_vec(size: usize) -> Vec<u8> {
     let mut ret = vec![0; size];
     rand::rng().fill_bytes(&mut ret[..]);
     ret
+}
+
+fn test_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls_aws_lc_rs::DEFAULT_PROVIDER)
 }

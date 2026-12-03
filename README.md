@@ -20,8 +20,9 @@ The project was founded by [Dirkjan Ochtman](https://github.com/djc) and
 - Simultaneous client/server operation
 - Ordered and unordered stream reads for improved performance
 - Works on stable Rust, tested on Linux, macOS and Windows
-- Pluggable cryptography, with a standard implementation backed by
-  [rustls][rustls] and [AWS-LC][aws-lc]
+- Pluggable cryptography with a [rustls][rustls] integration. Applications choose their TLS
+  provider, such as [AWS-LC][aws-lc], and pass it to the configuration. Quinn’s `ring` and
+  `aws-lc-rs` features select the backend for QUIC token cryptography.
 - Application-layer datagrams for small, unreliable messages
 - Future-based async API
 
@@ -74,11 +75,10 @@ its UDP buffer sizes.
 
 ### Certificates
 
-By default, Quinn clients validate the cryptographic identity of servers they
-connect to. This prevents an active, on-path attacker from intercepting
-messages, but requires trusting some certificate authority. For many purposes,
-this can be accomplished by using certificates from [Let's Encrypt][letsencrypt]
-for servers, and relying on the default configuration for clients.
+Quinn clients can validate the cryptographic identity of servers using the platform trust store.
+Configure a client with `ClientConfig::try_with_platform_verifier` and pass the application's
+rustls `CryptoProvider`. This lets clients trust server certificates from a certificate authority
+such as [Let's Encrypt][letsencrypt].
 
 For some cases, including peer-to-peer, trust-on-first-use, deliberately
 insecure applications, or any case where servers are not identified by domain

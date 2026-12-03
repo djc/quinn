@@ -13,18 +13,15 @@ workspace = ".."
 [features]
 # NOTE: Please keep this in sync with the feature list in `.github/workflows/codecov.yml`, see
 # comment in that file for more information.
-default = ["rustls-aws-lc-rs", "tracing-log", "bloom"]
+default = ["rustls", "ring", "tracing-log", "bloom"]
 aws-lc-rs = ["dep:aws-lc-rs", "aws-lc-rs?/aws-lc-sys", "aws-lc-rs?/prebuilt-nasm"]
-aws-lc-rs-fips = ["aws-lc-rs", "aws-lc-rs?/fips"]
+aws-lc-rs-fips = ["aws-lc-rs", "aws-lc-rs?/fips", "rustls-aws-lc-rs/fips"]
 # Enables BloomTokenLog, and uses it by default
 bloom = ["dep:fastbloom"]
-# For backwards compatibility, `rustls` forwards to `rustls-aws-lc-rs`
-rustls = ["rustls-aws-lc-rs"]
-# Enable rustls with the `aws-lc-rs` crypto provider
-rustls-aws-lc-rs = ["dep:rustls", "dep:rustls-aws-lc-rs", "aws-lc-rs"]
-rustls-aws-lc-rs-fips = ["rustls-aws-lc-rs", "aws-lc-rs-fips", "rustls-aws-lc-rs?/fips"]
+# Enable rustls integration. The application supplies the TLS crypto provider.
+rustls = ["dep:rustls"]
 ring = ["dep:ring"]
-# Provides `ClientConfig::with_platform_verifier()` convenience method
+# Provides `ClientConfig::try_with_platform_verifier()` convenience method
 platform-verifier = ["dep:rustls-platform-verifier"]
 # Configure `tracing` to log events via `log` if no `tracing` subscriber exists.
 tracing-log = ["tracing/log"]
@@ -44,8 +41,7 @@ rustc-hash = { workspace = true }
 rand = { workspace = true }
 rand_pcg = "0.10"
 ring = { workspace = true, optional = true }
-rustls = { workspace = true, optional = true }
-rustls-aws-lc-rs = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true, features = ["std"] }
 rustls-platform-verifier = { workspace = true, optional = true }
 slab = { workspace = true }
 thiserror = { workspace = true }
@@ -64,6 +60,7 @@ web-time = { workspace = true }
 assert_matches = { workspace = true }
 hex-literal = { workspace = true  }
 rcgen = { workspace = true }
+rustls-aws-lc-rs = { workspace = true }
 rustls-util = { workspace = true }
 tracing-subscriber = { workspace = true }
 wasm-bindgen-test = { workspace = true }
@@ -73,4 +70,4 @@ workspace = true
 
 [package.metadata.docs.rs]
 # all non-default features except fips (cannot build on docs.rs environment)
-features = ["rustls-aws-lc-rs", "platform-verifier", "log", "rustls-log"]
+features = ["rustls", "aws-lc-rs", "ring", "platform-verifier", "tracing-log", "rustls-log"]

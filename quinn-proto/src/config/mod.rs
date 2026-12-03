@@ -5,18 +5,18 @@ use std::{
     sync::Arc,
 };
 
-#[cfg(feature = "rustls-aws-lc-rs")]
-use rustls::client::WebPkiServerVerifier;
-#[cfg(feature = "rustls-aws-lc-rs")]
+#[cfg(all(feature = "rustls", any(feature = "aws-lc-rs", feature = "ring")))]
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+#[cfg(feature = "rustls")]
+use rustls::{client::WebPkiServerVerifier, crypto::CryptoProvider};
 use thiserror::Error;
 
 #[cfg(feature = "bloom")]
 use crate::BloomTokenLog;
 #[cfg(not(feature = "bloom"))]
 use crate::NoneTokenLog;
-#[cfg(feature = "rustls-aws-lc-rs")]
-use crate::crypto::rustls::{QuicServerConfig, configured_provider};
+#[cfg(all(feature = "rustls", any(feature = "aws-lc-rs", feature = "ring")))]
+use crate::crypto::rustls::QuicServerConfig;
 use crate::{
     DEFAULT_SUPPORTED_VERSIONS, Duration, MAX_CID_SIZE, RandomConnectionIdGenerator, SystemTime,
     TokenLog, TokenMemoryCache, TokenStore, VarInt, VarIntBoundsExceeded,
@@ -369,17 +369,18 @@ impl ServerConfig {
     }
 }
 
-#[cfg(feature = "rustls-aws-lc-rs")]
+#[cfg(all(feature = "rustls", any(feature = "aws-lc-rs", feature = "ring")))]
 impl ServerConfig {
     /// Create a server config with the given certificate chain to be presented to clients
     ///
-    /// Uses a randomized handshake token key.
+    /// Uses the supplied TLS crypto provider and a randomized handshake token key.
     pub fn with_single_cert(
         cert_chain: Vec<CertificateDer<'static>>,
         key: PrivateKeyDer<'static>,
+        provider: Arc<CryptoProvider>,
     ) -> Result<Self, rustls::Error> {
         Ok(Self::with_crypto(Arc::new(QuicServerConfig::new(
-            cert_chain, key,
+            cert_chain, key, provider,
         )?)))
     }
 }
@@ -494,8 +495,8 @@ impl ValidationTokenConfig {
     #[allow(rustdoc::redundant_explicit_links)] // which links are redundant depends on features
     /// Set a custom [`TokenLog`]
     ///
-    /// If the `bloom` feature is enabled (which it is by default), defaults to a default
-    /// [`BloomTokenLog`][crate::BloomTokenLog], which is suitable for most internet applications.
+    /// With the default `bloom` feature, uses a `BloomTokenLog` suitable for most internet
+    /// applications.
     ///
     /// If the `bloom` feature is disabled, defaults to [`NoneTokenLog`][crate::NoneTokenLog],
     /// which makes the server ignore all address validation tokens (that is, tokens originating
@@ -614,24 +615,27 @@ impl ClientConfig {
     }
 }
 
-#[cfg(feature = "rustls-aws-lc-rs")]
+#[cfg(feature = "rustls")]
 impl ClientConfig {
     /// Create a client configuration that trusts the platform's native roots
     #[cfg(feature = "platform-verifier")]
-    pub fn try_with_platform_verifier() -> Result<Self, rustls::Error> {
+    pub fn try_with_platform_verifier(
+        provider: Arc<CryptoProvider>,
+    ) -> Result<Self, rustls::Error> {
         Ok(Self::new(Arc::new(
-            crypto::rustls::QuicClientConfig::with_platform_verifier()?,
+            crypto::rustls::QuicClientConfig::with_platform_verifier(provider)?,
         )))
     }
 
     /// Create a client configuration that trusts specified trust anchors
     pub fn with_root_certificates(
         roots: Arc<rustls::RootCertStore>,
-    ) -> Result<Self, rustls::client::VerifierBuilderError> {
-        let provider = configured_provider();
+        provider: Arc<CryptoProvider>,
+    ) -> Result<Self, crypto::rustls::ClientConfigError> {
         Ok(Self::new(Arc::new(crypto::rustls::QuicClientConfig::new(
             Arc::new(WebPkiServerVerifier::builder(roots, &provider).build()?),
-        ))))
+            provider,
+        )?)))
     }
 }
 

@@ -665,8 +665,7 @@ fn server_crypto_inner(
         )
     });
 
-    let mut config =
-        QuicServerConfig::inner_with_provider(vec![cert], key, test_provider()).unwrap();
+    let mut config = QuicServerConfig::inner(vec![cert], key, test_handshake_provider()).unwrap();
     if let Some(alpn) = alpn {
         config.alpn_protocols = alpn.into_iter().map(ApplicationProtocol::from).collect();
     }
@@ -690,16 +689,16 @@ pub(super) fn client_config_with_certs(certs: Vec<CertificateDer<'static>>) -> C
     ClientConfig::new(Arc::new(client_crypto_inner(
         Some(certs),
         None,
-        test_provider(),
+        test_handshake_provider(),
     )))
 }
 
 pub(super) fn client_crypto() -> QuicClientConfig {
-    client_crypto_inner(None, None, test_provider())
+    client_crypto_inner(None, None, test_handshake_provider())
 }
 
 pub(super) fn client_crypto_with_alpn(protocols: Vec<Vec<u8>>) -> QuicClientConfig {
-    client_crypto_with_alpn_and_provider(protocols, test_provider())
+    client_crypto_with_alpn_and_provider(protocols, test_handshake_provider())
 }
 
 pub(super) fn client_crypto_with_alpn_and_provider(
@@ -722,7 +721,7 @@ fn client_crypto_inner(
     let verifier = WebPkiServerVerifier::builder(Arc::new(roots), &provider)
         .build()
         .unwrap();
-    let mut inner = QuicClientConfig::inner_with_provider(Arc::new(verifier), provider);
+    let mut inner = QuicClientConfig::inner(Arc::new(verifier), provider).unwrap();
     inner.key_log = Arc::new(KeyLogFile::new());
     if let Some(alpn) = alpn {
         inner.alpn_protocols = alpn.into_iter().map(ApplicationProtocol::from).collect();
@@ -731,18 +730,14 @@ fn client_crypto_inner(
     inner.try_into().unwrap()
 }
 
-#[cfg(feature = "rustls-aws-lc-rs-fips")]
-fn test_provider() -> Arc<CryptoProvider> {
-    Arc::new(CryptoProvider {
-        kx_groups: vec![rustls_aws_lc_rs::kx_group::SECP256R1].into(),
-        ..rustls_aws_lc_rs::DEFAULT_FIPS_PROVIDER
-    })
-}
+fn test_handshake_provider() -> Arc<CryptoProvider> {
+    #[cfg(feature = "aws-lc-rs-fips")]
+    let group = rustls_aws_lc_rs::kx_group::SECP256R1;
+    #[cfg(not(feature = "aws-lc-rs-fips"))]
+    let group = rustls_aws_lc_rs::kx_group::X25519;
 
-#[cfg(all(feature = "rustls-aws-lc-rs", not(feature = "rustls-aws-lc-rs-fips")))]
-fn test_provider() -> Arc<CryptoProvider> {
     Arc::new(CryptoProvider {
-        kx_groups: vec![rustls_aws_lc_rs::kx_group::X25519].into(),
+        kx_groups: vec![group].into(),
         ..rustls_aws_lc_rs::DEFAULT_PROVIDER
     })
 }

@@ -11,15 +11,19 @@ use rustls::{
 fn main() {
     let (self_signed_certs, self_signed_key) = generate_self_signed_cert().unwrap();
     let (certs, key) = read_certs_from_file().unwrap();
-    let server_config = quinn::ServerConfig::with_single_cert(certs, key);
-    let client_config = quinn::ClientConfig::try_with_platform_verifier().unwrap();
+    let provider = Arc::new(rustls_aws_lc_rs::DEFAULT_PROVIDER);
+    let server_config =
+        quinn::ServerConfig::with_single_cert(certs, key, provider.clone()).unwrap();
+    let client_config = quinn::ClientConfig::try_with_platform_verifier(provider).unwrap();
 }
 
 #[allow(dead_code)] // Included in `certificate.md`
 fn configure_client() -> Result<ClientConfig, Box<dyn Error>> {
-    let crypto = rustls::ClientConfig::builder(Arc::new(rustls_aws_lc_rs::DEFAULT_PROVIDER))
+    let provider = Arc::new(rustls_aws_lc_rs::DEFAULT_PROVIDER);
+    let verifier = Arc::new(SkipServerVerification(provider.clone()));
+    let crypto = rustls::ClientConfig::builder(provider)
         .dangerous()
-        .with_custom_certificate_verifier(SkipServerVerification::new())
+        .with_custom_certificate_verifier(verifier)
         .with_no_client_auth()?;
 
     Ok(ClientConfig::new(Arc::new(QuicClientConfig::try_from(
@@ -30,12 +34,6 @@ fn configure_client() -> Result<ClientConfig, Box<dyn Error>> {
 // Implementation of `ServerVerifier` that verifies everything as trustworthy.
 #[derive(Debug)]
 struct SkipServerVerification(Arc<CryptoProvider>);
-
-impl SkipServerVerification {
-    fn new() -> Arc<Self> {
-        Arc::new(Self(Arc::new(rustls_aws_lc_rs::DEFAULT_PROVIDER)))
-    }
-}
 
 impl danger::ServerVerifier for SkipServerVerification {
     fn verify_identity<'a>(

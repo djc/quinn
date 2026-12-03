@@ -7,16 +7,21 @@ use rustls::{
     self, ConnectionOutputs, KeyingMaterialExporter, TlsInputBuffer,
     client::danger::ServerVerifier,
     crypto::{
-        CipherSuite, CryptoProvider, Identity,
+        CipherSuite, CryptoProvider,
         cipher::{AeadKey, Iv},
     },
     enums::ProtocolVersion,
-    error::AlertDescription,
-    pki_types::{CertificateDer, PrivateKeyDer, ServerName},
+    error::{AlertDescription, ApiMisuse},
+    pki_types::ServerName,
     quic::{
         ClientHandshake, DirectionalKeys, HeaderProtectionKey, KeyChange, PacketKey, QuicEvent,
         Secrets, ServerHandshake, Side as QuicSide, Space, Suite, Version,
     },
+};
+#[cfg(any(feature = "aws-lc-rs", feature = "ring"))]
+use rustls::{
+    crypto::Identity,
+    pki_types::{CertificateDer, PrivateKeyDer},
 };
 #[cfg(feature = "platform-verifier")]
 use rustls_platform_verifier::BuilderVerifierExt;
@@ -263,7 +268,7 @@ pub struct HandshakeData {
 ///
 /// Quinn implicitly constructs a `QuicClientConfig` with reasonable defaults within
 /// [`ClientConfig::with_root_certificates()`][root_certs] and
-/// [`ClientConfig::try_with_platform_verifier()`][platform].
+/// `ClientConfig::try_with_platform_verifier()`.
 /// Alternatively, `QuicClientConfig`'s [`TryFrom`] implementation can be used to wrap around a
 /// custom [`rustls::ClientConfig`], in which case care should be taken around certain points:
 ///
@@ -277,7 +282,6 @@ pub struct HandshakeData {
 /// 256 server names.
 ///
 /// [root_certs]: crate::config::ClientConfig::with_root_certificates()
-/// [platform]: crate::config::ClientConfig::try_with_platform_verifier()
 pub struct QuicClientConfig {
     pub(crate) inner: Arc<rustls::ClientConfig>,
     initial: Suite,
@@ -285,33 +289,23 @@ pub struct QuicClientConfig {
 
 impl QuicClientConfig {
     #[cfg(feature = "platform-verifier")]
-    pub(crate) fn with_platform_verifier() -> Result<Self, Error> {
-        let mut inner = rustls::ClientConfig::builder(configured_provider())
+    pub(crate) fn with_platform_verifier(provider: Arc<CryptoProvider>) -> Result<Self, Error> {
+        let mut inner = rustls::ClientConfig::builder(provider)
             .with_platform_verifier()?
-            .with_no_client_auth()
-            .expect("default providers are valid for QUIC");
-
+            .with_no_client_auth()?;
         inner.enable_early_data = true;
-        Ok(Self {
-            // We're confident that the default providers contain TLS13_AES_128_GCM_SHA256
-            initial: initial_suite_from_provider(inner.provider())
-                .expect("no initial cipher suite found"),
-            inner: Arc::new(inner),
-        })
+        inner
+            .try_into()
+            .map_err(|_| ApiMisuse::NoQuicInitialCipherSuite.into())
     }
 
-    /// Initialize a sane QUIC-compatible TLS client configuration
-    ///
-    /// QUIC requires that TLS 1.3 be enabled. Advanced users can use any [`rustls::ClientConfig`] that
-    /// satisfies this requirement.
-    pub(crate) fn new(verifier: Arc<dyn ServerVerifier>) -> Self {
-        let inner = Self::inner(verifier);
-        Self {
-            // We're confident that the default providers contain TLS13_AES_128_GCM_SHA256
-            initial: initial_suite_from_provider(inner.provider())
-                .expect("no initial cipher suite found"),
-            inner: Arc::new(inner),
-        }
+    pub(crate) fn new(
+        verifier: Arc<dyn ServerVerifier>,
+        provider: Arc<CryptoProvider>,
+    ) -> Result<Self, Error> {
+        Self::inner(verifier, provider)?
+            .try_into()
+            .map_err(|_| ApiMisuse::NoQuicInitialCipherSuite.into())
     }
 
     /// Initialize a QUIC-compatible TLS client configuration with a separate initial cipher suite
@@ -327,22 +321,17 @@ impl QuicClientConfig {
         }
     }
 
-    pub(crate) fn inner(verifier: Arc<dyn ServerVerifier>) -> rustls::ClientConfig {
-        Self::inner_with_provider(verifier, configured_provider())
-    }
-
-    pub(crate) fn inner_with_provider(
+    pub(crate) fn inner(
         verifier: Arc<dyn ServerVerifier>,
         provider: Arc<CryptoProvider>,
-    ) -> rustls::ClientConfig {
+    ) -> Result<rustls::ClientConfig, Error> {
         let mut config = rustls::ClientConfig::builder(provider)
             .dangerous()
             .with_custom_certificate_verifier(verifier)
-            .with_no_client_auth()
-            .expect("default providers are valid for QUIC");
+            .with_no_client_auth()?;
 
         config.enable_early_data = true;
-        config
+        Ok(config)
     }
 }
 
@@ -418,10 +407,22 @@ impl std::fmt::Display for NoInitialCipherSuite {
 
 impl std::error::Error for NoInitialCipherSuite {}
 
+/// An error while building a QUIC client configuration with trust anchors.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum ClientConfigError {
+    /// The supplied trust anchors could not be used to build a certificate verifier.
+    #[error(transparent)]
+    Verifier(#[from] rustls::client::VerifierBuilderError),
+    /// The TLS configuration could not be built for the supplied provider.
+    #[error(transparent)]
+    Tls(#[from] Error),
+}
+
 /// A QUIC-compatible TLS server configuration
 ///
 /// Quinn implicitly constructs a `QuicServerConfig` with reasonable defaults within
-/// [`ServerConfig::with_single_cert()`][single]. Alternatively, `QuicServerConfig`'s [`TryFrom`]
+/// `ServerConfig::with_single_cert()`. Alternatively, `QuicServerConfig`'s [`TryFrom`]
 /// implementation or `with_initial` method can be used to wrap around a custom
 /// [`rustls::ServerConfig`], in which case care should be taken around certain points:
 ///
@@ -429,24 +430,21 @@ impl std::error::Error for NoInitialCipherSuite {}
 ///   incoming 0-RTT data. QUIC prohibits `max_early_data_size` values other than 0 or `u32::MAX`.
 /// - The `rustls::ServerConfig` must have TLS 1.3 support enabled for conversion to succeed.
 ///
-/// [single]: crate::config::ServerConfig::with_single_cert()
 pub struct QuicServerConfig {
     inner: Arc<rustls::ServerConfig>,
     initial: Suite,
 }
 
 impl QuicServerConfig {
+    #[cfg(any(feature = "aws-lc-rs", feature = "ring"))]
     pub(crate) fn new(
         cert_chain: Vec<CertificateDer<'static>>,
         key: PrivateKeyDer<'static>,
+        provider: Arc<CryptoProvider>,
     ) -> Result<Self, Error> {
-        let inner = Self::inner(cert_chain, key)?;
-        Ok(Self {
-            // We're confident that the default providers contain TLS13_AES_128_GCM_SHA256
-            initial: initial_suite_from_provider(inner.provider())
-                .expect("no initial cipher suite found"),
-            inner: Arc::new(inner),
-        })
+        Self::inner(cert_chain, key, provider)?
+            .try_into()
+            .map_err(|_| ApiMisuse::NoQuicInitialCipherSuite.into())
     }
 
     /// Initialize a QUIC-compatible TLS server configuration with a separate initial cipher suite
@@ -468,14 +466,8 @@ impl QuicServerConfig {
     /// QUIC requires that TLS 1.3 be enabled, and that the maximum early data size is either 0 or
     /// `u32::MAX`. Advanced users can use any [`rustls::ServerConfig`] that satisfies these
     /// requirements.
+    #[cfg(any(feature = "aws-lc-rs", feature = "ring"))]
     pub(crate) fn inner(
-        cert_chain: Vec<CertificateDer<'static>>,
-        key: PrivateKeyDer<'static>,
-    ) -> Result<rustls::ServerConfig, Error> {
-        Self::inner_with_provider(cert_chain, key, configured_provider())
-    }
-
-    pub(crate) fn inner_with_provider(
         cert_chain: Vec<CertificateDer<'static>>,
         key: PrivateKeyDer<'static>,
         provider: Arc<CryptoProvider>,
@@ -851,10 +843,6 @@ pub(crate) fn initial_suite_from_provider(provider: &Arc<CryptoProvider>) -> Opt
             CipherSuite::TLS13_AES_128_GCM_SHA256 => Suite::try_from(suite).ok(),
             _ => None,
         })
-}
-
-pub(crate) fn configured_provider() -> Arc<CryptoProvider> {
-    Arc::new(rustls_aws_lc_rs::DEFAULT_PROVIDER)
 }
 
 fn to_vec(params: &TransportParameters) -> Vec<u8> {

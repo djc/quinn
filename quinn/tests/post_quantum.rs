@@ -1,4 +1,4 @@
-#![cfg(feature = "rustls-aws-lc-rs")]
+#![cfg(feature = "rustls")]
 
 use std::{
     error::Error,

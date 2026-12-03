@@ -15,22 +15,19 @@ rust-version.workspace = true
 [features]
 # NOTE: Please keep this in sync with the feature list in `.github/workflows/codecov.yml`, see
 # comment in that file for more information.
-default = ["tracing-log", "platform-verifier", "runtime-tokio", "rustls-aws-lc-rs", "bloom"]
+default = ["tracing-log", "platform-verifier", "runtime-tokio", "rustls", "ring", "bloom"]
 # Enables `Endpoint::client` and `Endpoint::server` conveniences
 aws-lc-rs = ["proto/aws-lc-rs"]
-aws-lc-rs-fips = ["proto/aws-lc-rs-fips"]
+aws-lc-rs-fips = ["aws-lc-rs", "proto/aws-lc-rs-fips", "rustls-aws-lc-rs/fips"]
 # Enables BloomTokenLog, and uses it by default
 bloom = ["proto/bloom"]
 # Records how long locks are held, and warns if they are held >= 1ms
 lock_tracking = []
-# Provides `ClientConfig::with_platform_verifier()` convenience method
+# Provides `ClientConfig::try_with_platform_verifier()` convenience method
 platform-verifier = ["proto/platform-verifier"]
-# For backwards compatibility, `rustls` forwards to `rustls-aws-lc-rs`
-rustls = ["rustls-aws-lc-rs"]
-# Enable rustls with the `aws-lc-rs` crypto provider
-rustls-aws-lc-rs = ["__rustls", "dep:rustls-aws-lc-rs", "aws-lc-rs", "proto/rustls-aws-lc-rs", "proto/aws-lc-rs"]
-rustls-aws-lc-rs-fips = ["rustls-aws-lc-rs", "aws-lc-rs-fips", "proto/rustls-aws-lc-rs-fips", "proto/aws-lc-rs-fips"]
-# Use `ring` for QUIC handshake tokens and stateless resets.
+# Enable rustls integration. The application supplies the TLS crypto provider.
+rustls = ["dep:rustls", "proto/rustls"]
+# Use `ring` for QUIC token protection.
 # Outside wasm*-unknown-unknown targets, this enables `Endpoint::client` and `Endpoint::server` conveniences.
 ring = ["proto/ring"]
 runtime-tokio = ["tokio/time", "tokio/rt", "tokio/net"]
@@ -46,8 +43,7 @@ qlog = ["proto/qlog"]
 # Internal (PRIVATE!) features used to aid testing.
 # Don't rely on these whatsoever. They may disappear at any time.
 
-__rustls-post-quantum-test =  ["rustls-aws-lc-rs"]
-__rustls = ["dep:rustls"]
+__rustls-post-quantum-test = ["rustls", "aws-lc-rs", "runtime-tokio"]
 
 [dependencies]
 async-io = { workspace = true, optional = true }
@@ -58,7 +54,6 @@ rustc-hash = { workspace = true }
 pin-project-lite = { workspace = true }
 proto = { package = "quinn-proto", path = "../quinn-proto", version = "0.12.0", default-features = false }
 rustls = { workspace = true, optional = true }
-rustls-aws-lc-rs = { workspace = true, optional = true }
 smol = { workspace = true, optional = true }
 thiserror = { workspace = true }
 tracing =  { workspace = true }
@@ -78,6 +73,7 @@ bencher = { workspace = true }
 directories-next = { workspace = true }
 rand = { workspace = true }
 rcgen = { workspace = true }
+rustls-aws-lc-rs = { workspace = true }
 rustls-util = { workspace = true }
 clap = { workspace = true }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "time", "macros", "test-util"] }
@@ -92,23 +88,23 @@ workspace = true
 
 [[example]]
 name = "server"
-required-features = ["__rustls"]
+required-features = ["rustls", "ring", "runtime-tokio"]
 
 [[example]]
 name = "client"
-required-features = ["__rustls"]
+required-features = ["rustls", "ring", "runtime-tokio"]
 
 [[example]]
 name = "insecure_connection"
-required-features = ["__rustls"]
+required-features = ["rustls", "ring", "runtime-tokio"]
 
 [[example]]
 name = "single_socket"
-required-features = ["__rustls"]
+required-features = ["rustls", "ring", "runtime-tokio"]
 
 [[example]]
 name = "connection"
-required-features = ["__rustls"]
+required-features = ["rustls", "ring", "runtime-tokio"]
 
 [[test]]
 name = "post_quantum"
@@ -117,8 +113,8 @@ required-features = ["__rustls-post-quantum-test"]
 [[bench]]
 name = "bench"
 harness = false
-required-features = ["__rustls"]
+required-features = ["rustls", "ring", "runtime-tokio"]
 
 [package.metadata.docs.rs]
 # all non-default features except fips (cannot build on docs.rs environment)
-features = ["lock_tracking", "rustls-aws-lc-rs", "platform-verifier", "runtime-tokio", "runtime-smol", "tracing-log", "rustls-log"]
+features = ["lock_tracking", "rustls", "aws-lc-rs", "ring", "platform-verifier", "runtime-tokio", "runtime-smol", "tracing-log", "rustls-log"]
