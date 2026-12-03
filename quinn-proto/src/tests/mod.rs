@@ -214,6 +214,75 @@ fn lifecycle() {
 }
 
 #[test]
+fn custom_tls_input_buffer() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use rustls::TlsInputBuffer;
+
+    use crate::crypto::rustls::QuicInputBuffer;
+
+    struct TestInput {
+        inner: rustls::VecInput,
+        received: Arc<AtomicUsize>,
+    }
+
+    impl QuicInputBuffer for TestInput {
+        fn extend_from_slice(&mut self, mut bytes: &[u8]) {
+            self.received.fetch_add(bytes.len(), Ordering::Relaxed);
+            while !bytes.is_empty() {
+                self.inner.read(&mut bytes).unwrap();
+            }
+        }
+    }
+
+    impl TlsInputBuffer for TestInput {
+        fn slice_mut(&mut self) -> &mut [u8] {
+            self.inner.slice_mut()
+        }
+
+        fn discard(&mut self, num_bytes: usize) {
+            self.inner.discard(num_bytes);
+        }
+
+        fn received_close_notify(&mut self) {
+            self.inner.received_close_notify();
+        }
+
+        fn has_seen_eof(&self) -> bool {
+            self.inner.has_seen_eof()
+        }
+    }
+
+    let received = Arc::new(AtomicUsize::new(0));
+    let factory_received = received.clone();
+    let created = Arc::new(AtomicUsize::new(0));
+    let factory_created = created.clone();
+    let crypto = server_crypto().with_tls_input_buffer(move || {
+        factory_created.fetch_add(1, Ordering::Relaxed);
+        TestInput {
+            inner: rustls::VecInput::default(),
+            received: factory_received.clone(),
+        }
+    });
+    let config = ServerConfig::with_crypto(Arc::new(crypto));
+    let mut received_before = 0;
+    for connection in 1..=2 {
+        let mut pair = Pair::new(Default::default(), config.clone());
+        pair.connect();
+
+        assert_eq!(created.load(Ordering::Relaxed), connection);
+        let received_after = received.load(Ordering::Relaxed);
+        assert!(received_after > received_before);
+        received_before = received_after;
+    }
+
+    let mut pair = Pair::new(Default::default(), server_config());
+    pair.connect();
+    assert_eq!(created.load(Ordering::Relaxed), 2);
+    assert_eq!(received.load(Ordering::Relaxed), received_before);
+}
+
+#[test]
 fn stats_include_congestion_controller_bandwidth_estimate() {
     const WINDOW: u64 = 12_000;
     const BANDWIDTH_ESTIMATE: u64 = 4_000_000;
