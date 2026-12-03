@@ -14,8 +14,8 @@ use rustls::{
     error::AlertDescription,
     pki_types::{CertificateDer, PrivateKeyDer, ServerName},
     quic::{
-        ClientHandshake, DirectionalKeys, HeaderProtectionKey, KeyChange, PacketKey, QuicEvent,
-        Secrets, ServerHandshake, Side as QuicSide, Space, Suite, Version,
+        ClientHandshake, DirectionalKeys, HeaderProtectionKey, KeyChange, NeedsInput, PacketKey,
+        QuicEvent, Secrets, ServerHandshake, Side as QuicSide, Space, Suite, Version,
     },
 };
 #[cfg(feature = "platform-verifier")]
@@ -118,17 +118,7 @@ impl crypto::Session for TlsSession {
             let before = self.input.len();
             self.inner
                 .read_hs(&mut self.input, &mut self.pending_events, space)
-                .map_err(|e| {
-                    let mut error = match AlertDescription::try_from(&e) {
-                        Ok(alert) => TransportError::new(
-                            TransportErrorCode::crypto(alert.into()),
-                            e.to_string(),
-                        ),
-                        Err(()) => TransportError::PROTOCOL_VIOLATION(format!("TLS error: {e}")),
-                    };
-                    error.crypto = Some(Arc::new(e));
-                    error
-                })?;
+                .map_err(transport_error_from_rustls)?;
             if self.input.is_empty() || self.input.len() == before {
                 break;
             }
@@ -533,6 +523,33 @@ impl crypto::ServerConfig for QuicServerConfig {
         })
     }
 
+    fn start_session_from_accepted(
+        self: Arc<Self>,
+        version: u32,
+        params: &TransportParameters,
+        accepted: Accepted,
+    ) -> Result<Box<dyn crypto::Session>, TransportError> {
+        // Safe: `start_session_from_accepted()` is never called if `initial_keys()` rejected
+        // `version`.
+        let version = interpret_version(version).unwrap();
+        let mut session = TlsSession {
+            version,
+            got_handshake_data: false,
+            next_secrets: None,
+            exporter: None,
+            inner: QuicConnection::Server {
+                state: Some(ServerHandshake::Accepted(accepted.inner)),
+                config: self.inner.clone(),
+                params: to_vec(params),
+            },
+            input: accepted.input,
+            pending_events: VecDeque::new(),
+            suite: self.initial,
+        };
+        crypto::Session::read_handshake(&mut session, SpaceId::Initial, &[])?;
+        Ok(Box::new(session))
+    }
+
     fn initial_keys(
         &self,
         version: u32,
@@ -556,6 +573,79 @@ impl crypto::ServerConfig for QuicServerConfig {
         let mut result = [0; 16];
         result.copy_from_slice(tag.as_ref());
         result
+    }
+}
+
+/// A rustls QUIC handshake paused after reading ClientHello.
+pub struct Accepted {
+    inner: rustls::server::Accepted<rustls::quic::Quic>,
+    input: HandshakeInput,
+}
+
+impl Accepted {
+    /// Get the ClientHello for this connection.
+    pub fn client_hello(&self) -> rustls::server::ClientHello<'_> {
+        self.inner.client_hello()
+    }
+}
+
+/// Reads a rustls QUIC ClientHello before a server configuration is selected.
+pub(crate) struct Acceptor {
+    state: Option<NeedsInput<rustls::ServerSide>>,
+    input: HandshakeInput,
+}
+
+impl Acceptor {
+    pub(crate) fn new(version: u32) -> Result<Self, UnsupportedVersion> {
+        Ok(Self {
+            state: Some(ServerHandshake::start(interpret_version(version)?)),
+            input: HandshakeInput::default(),
+        })
+    }
+
+    pub(crate) fn read_hs(&mut self, plaintext: &[u8]) -> Result<Option<Accepted>, TransportError> {
+        self.input.extend_from_slice(plaintext);
+        loop {
+            let before = self.input.len();
+            let Some(state) = self.state.take() else {
+                return Err(TransportError::INTERNAL_ERROR(
+                    "rustls acceptor used after completion",
+                ));
+            };
+            let mut events = Vec::new();
+            let state = state
+                .process(&mut self.input, &mut events, Space::Initial)
+                .map_err(transport_error_from_rustls)?;
+            if !events.is_empty() {
+                return Err(TransportError::INTERNAL_ERROR(
+                    "rustls emitted data before config selection",
+                ));
+            }
+            match state {
+                ServerHandshake::NeedsInput(state) => {
+                    self.state = Some(state);
+                    if self.input.is_empty() || self.input.len() == before {
+                        return Ok(None);
+                    }
+                }
+                ServerHandshake::Accepted(inner) => {
+                    return Ok(Some(Accepted {
+                        inner,
+                        input: std::mem::take(&mut self.input),
+                    }));
+                }
+                ServerHandshake::VerifyClientIdentity(_) | ServerHandshake::Complete(_) => {
+                    return Err(TransportError::INTERNAL_ERROR(
+                        "rustls advanced past ClientHello without a server config",
+                    ));
+                }
+                _ => {
+                    return Err(TransportError::INTERNAL_ERROR(
+                        "rustls returned an unsupported server handshake state",
+                    ));
+                }
+            }
+        }
     }
 }
 
@@ -616,6 +706,7 @@ impl QuicConnection {
                     ServerHandshake::NeedsInput(session) => {
                         session.process(input, &mut output, space)?
                     }
+                    accepted @ ServerHandshake::Accepted(_) => accepted,
                     ServerHandshake::Complete(mut session) => {
                         session.read_hs(input, space)?;
                         output.extend(session.events());
@@ -830,6 +921,15 @@ impl TlsInputBuffer for HandshakeInput {
     fn has_seen_eof(&self) -> bool {
         false
     }
+}
+
+fn transport_error_from_rustls(e: Error) -> TransportError {
+    let mut error = match AlertDescription::try_from(&e) {
+        Ok(alert) => TransportError::new(TransportErrorCode::crypto(alert.into()), e.to_string()),
+        Err(()) => TransportError::PROTOCOL_VIOLATION(format!("TLS error: {e}")),
+    };
+    error.crypto = Some(Arc::new(e));
+    error
 }
 
 fn retry_key_for_version(version: Version, initial_suite: &Suite) -> Box<dyn PacketKey> {

@@ -7,6 +7,9 @@ use std::{
     sync::Arc,
 };
 
+#[cfg(feature = "rustls-aws-lc-rs")]
+use std::collections::VecDeque;
+
 use bytes::{BufMut, Bytes, BytesMut};
 use rand::{
     Rng, RngExt, SeedableRng,
@@ -36,6 +39,12 @@ use crate::{
     },
     token::{IncomingToken, InvalidRetryTokenError, Token, TokenPayload},
     transport_parameters::{PreferredAddress, TransportParameters},
+};
+
+#[cfg(feature = "rustls-aws-lc-rs")]
+use crate::{
+    connection::{MAX_ACK_BLOCKS, assembler::Assembler},
+    range_set::ArrayRangeSet,
 };
 
 /// The main entry point to the library
@@ -221,6 +230,15 @@ impl Endpoint {
                     let incoming_buffer = &mut self.incoming_buffers[incoming_idx];
                     let config = &incoming_buffer.server_config;
 
+                    if incoming_buffer.addresses != addresses {
+                        debug!(
+                            remote = %addresses.remote,
+                            expected = %incoming_buffer.addresses.remote,
+                            "discarding pending incoming datagram from unexpected path"
+                        );
+                        return None;
+                    }
+
                     if incoming_buffer
                         .total_bytes
                         .checked_add(datagram_len as u64)
@@ -233,6 +251,9 @@ impl Endpoint {
                         incoming_buffer.datagrams.push(event);
                         incoming_buffer.total_bytes += datagram_len as u64;
                         self.all_incoming_buffers_total_bytes += datagram_len as u64;
+                        if mem::take(&mut incoming_buffer.notify_on_datagram) {
+                            return Some(DatagramEvent::IncomingData(incoming_idx));
+                        }
                     }
 
                     None
@@ -520,8 +541,10 @@ impl Endpoint {
 
         let incoming_idx = self.incoming_buffers.insert(IncomingBuffer {
             server_config,
+            addresses,
             datagrams: Vec::new(),
             total_bytes: 0,
+            notify_on_datagram: false,
         });
         self.index
             .insert_initial_incoming(header.dst_cid, incoming_idx);
@@ -615,6 +638,31 @@ impl Endpoint {
             }));
         }
 
+        if self.local_cid_generator.cid_len() == 0
+            && self
+                .index
+                .incoming_connection_remotes
+                .contains_key(&incoming.addresses)
+        {
+            debug!(
+                remote = %incoming.addresses.remote,
+                "refusing connection because its zero-length CID route is already in use"
+            );
+            let response = self.initial_close(
+                version,
+                incoming.addresses,
+                &incoming.crypto,
+                src_cid,
+                TransportError::CONNECTION_REFUSED("zero-length connection ID route in use"),
+                buf,
+            );
+            self.ignore(incoming);
+            return Err(Box::new(AcceptError {
+                cause: ConnectionError::CidsExhausted,
+                response: Some(response),
+            }));
+        }
+
         if self.cids_exhausted() {
             debug!("refusing connection");
             let response = self.initial_close(
@@ -684,6 +732,8 @@ impl Endpoint {
             packet,
             rest,
             crypto,
+            #[cfg(feature = "rustls-aws-lc-rs")]
+            token,
             incoming_idx,
             improper_drop_warner,
             ..
@@ -692,7 +742,6 @@ impl Endpoint {
 
         let mut rng_seed = [0; 32];
         self.rng.fill_bytes(&mut rng_seed);
-        let server_crypto = server_config.crypto.clone();
         let args = ConnectionArgs {
             endpoint_config: self.config.clone(),
             transport_config: server_config.transport.clone(),
@@ -714,6 +763,14 @@ impl Endpoint {
             },
         };
 
+        if loc_cid.is_empty() {
+            let previous = self
+                .index
+                .incoming_connection_remotes
+                .insert(addresses, RouteDatagramTo::Incoming(incoming_idx));
+            debug_assert!(previous.is_none());
+        }
+
         Ok(Accepting {
             incoming_idx,
             packet_number,
@@ -721,11 +778,109 @@ impl Endpoint {
             rest,
             ecn,
             crypto,
-            server_crypto,
+            #[cfg(feature = "rustls-aws-lc-rs")]
+            token,
             params,
             args,
+            initial_sends: InitialSendState::default(),
+            #[cfg(feature = "rustls-aws-lc-rs")]
+            last_activity: received_at,
+            #[cfg(feature = "rustls-aws-lc-rs")]
+            rustls_buffered_datagrams: 0,
+            #[cfg(feature = "rustls-aws-lc-rs")]
+            rustls_input: VecDeque::new(),
             guard: AcceptDropGuard,
         })
+    }
+
+    /// Copy newly buffered datagrams into a staged rustls accept for processing outside the
+    /// endpoint lock, and request one notification when more data arrives.
+    #[cfg(feature = "rustls-aws-lc-rs")]
+    #[doc(hidden)]
+    pub fn buffer_rustls_acceptor_input(&mut self, accepting: &mut Accepting) {
+        let incoming_buffer = &mut self.incoming_buffers[accepting.incoming_idx];
+        incoming_buffer.notify_on_datagram = true;
+        accepting.rustls_input.extend(
+            incoming_buffer
+                .datagrams
+                .iter()
+                .skip(accepting.rustls_buffered_datagrams)
+                .cloned(),
+        );
+        accepting.rustls_buffered_datagrams = incoming_buffer.datagrams.len();
+    }
+
+    /// Replace the config captured by `start_accept` after ClientHello-based selection.
+    #[cfg(feature = "rustls-aws-lc-rs")]
+    #[doc(hidden)]
+    pub fn select_accepting_config(
+        &mut self,
+        accepting: &mut Accepting,
+        server_config: Option<Arc<ServerConfig>>,
+        now: Instant,
+    ) -> Result<(), ConnectionError> {
+        let server_config = server_config.unwrap_or_else(|| accepting.server_config().clone());
+        if server_config
+            .transport
+            .max_idle_timeout
+            .is_some_and(|timeout| {
+                timeout.into_inner() != 0
+                    && accepting.last_activity + Duration::from_millis(timeout.into()) <= now
+            })
+        {
+            return Err(ConnectionError::TimedOut);
+        }
+
+        let current_pref_addr_cid = accepting.args.side_args.pref_addr_cid();
+        let pref_addr_cid = match (current_pref_addr_cid, server_config.has_preferred_address()) {
+            (Some(cid), false) => {
+                self.index.retire(cid);
+                None
+            }
+            (None, true) => {
+                if self.cids_exhausted() {
+                    return Err(ConnectionError::CidsExhausted);
+                }
+                Some(self.new_cid(RouteDatagramTo::Incoming(accepting.incoming_idx)))
+            }
+            (cid, _) => cid,
+        };
+
+        let mut params = TransportParameters::new(
+            &server_config.transport,
+            &self.config,
+            self.local_cid_generator.as_ref(),
+            accepting.args.loc_cid,
+            Some(&server_config),
+            &mut self.rng,
+        );
+        params.stateless_reset_token = Some(ResetToken::new(
+            &*self.config.reset_key,
+            accepting.args.loc_cid,
+        ));
+        params.original_dst_cid = Some(accepting.token.orig_dst_cid);
+        params.retry_src_cid = accepting.token.retry_src_cid;
+        if let Some(cid) = pref_addr_cid {
+            params.preferred_address = Some(PreferredAddress {
+                address_v4: server_config.preferred_address_v4,
+                address_v6: server_config.preferred_address_v6,
+                connection_id: cid,
+                stateless_reset_token: ResetToken::new(&*self.config.reset_key, cid),
+            });
+        }
+
+        let path_validated = match &accepting.args.side_args {
+            SideArgs::Server { path_validated, .. } => *path_validated,
+            SideArgs::Client { .. } => unreachable!("accepting a client connection"),
+        };
+        accepting.params = params;
+        accepting.args.transport_config = server_config.transport.clone();
+        accepting.args.side_args = SideArgs::Server {
+            server_config,
+            pref_addr_cid,
+            path_validated,
+        };
+        Ok(())
     }
 
     /// Complete acceptance of a connection begun by [`start_accept()`](Self::start_accept)
@@ -749,6 +904,7 @@ impl Endpoint {
             version,
             src_cid,
             crypto,
+            initial_sends,
             result,
             guard,
         } = accepted;
@@ -759,11 +915,13 @@ impl Endpoint {
             Err(cause) => {
                 debug!("handshake failed: {}", cause);
                 let response = match &cause {
-                    ConnectionError::TransportError(e) => Some(self.initial_close(
+                    ConnectionError::TransportError(e) => Some(Self::initial_close_with(
                         version,
                         addresses,
                         &crypto,
                         src_cid,
+                        loc_cid,
+                        initial_sends.next_packet_number,
                         e.clone(),
                         buf,
                     )),
@@ -774,6 +932,14 @@ impl Endpoint {
                 self.index.retire(loc_cid);
                 if let Some(cid) = pref_addr_cid {
                     self.index.retire(cid);
+                }
+                if loc_cid.is_empty()
+                    && matches!(
+                        self.index.incoming_connection_remotes.get(&addresses),
+                        Some(RouteDatagramTo::Incoming(idx)) if *idx == incoming_idx
+                    )
+                {
+                    self.index.incoming_connection_remotes.remove(&addresses);
                 }
                 self.remove_incoming_buffer(incoming_idx);
                 return Err(Box::new(AcceptError { cause, response }));
@@ -798,6 +964,19 @@ impl Endpoint {
         }
 
         Ok((ch, conn))
+    }
+
+    /// Clean up a staged rustls accept before it has created a connection.
+    #[cfg(feature = "rustls-aws-lc-rs")]
+    #[doc(hidden)]
+    pub fn fail_accepting(
+        &mut self,
+        accepting: Accepting,
+        cause: ConnectionError,
+        buf: &mut Vec<u8>,
+    ) -> Box<AcceptError> {
+        self.finish_accept(accepting.fail(cause), buf)
+            .expect_err("failed staged accept unexpectedly created a connection")
     }
 
     /// Check if we should refuse a connection attempt regardless of the packet's contents
@@ -998,7 +1177,7 @@ impl Endpoint {
                     Side::Server => {
                         self.index
                             .incoming_connection_remotes
-                            .insert(conn_meta.addresses, ch);
+                            .insert(conn_meta.addresses, RouteDatagramTo::Connection(ch));
                     }
                     Side::Client => {
                         self.index
@@ -1027,7 +1206,23 @@ impl Endpoint {
         // shouldn't respond, and if it does, and the CID collides, we'll just drop the
         // unexpected response.
         let local_id = self.local_cid_generator.generate_cid();
-        let number = PacketNumber::U8(0);
+        Self::initial_close_with(
+            version, addresses, crypto, remote_id, local_id, 0, reason, buf,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn initial_close_with(
+        version: u32,
+        addresses: FourTuple,
+        crypto: &Keys,
+        remote_id: ConnectionId,
+        local_id: ConnectionId,
+        packet_number: u64,
+        reason: TransportError,
+        buf: &mut Vec<u8>,
+    ) -> Transmit {
+        let number = PacketNumber::new(packet_number, 0);
         let header = Header::Initial(InitialHeader {
             dst_cid: remote_id,
             src_cid: local_id,
@@ -1041,7 +1236,11 @@ impl Endpoint {
             INITIAL_MTU as usize - partial_encode.header_len - crypto.packet.local.tag_len();
         frame::Close::from(reason).encode(buf, max_len);
         buf.resize(buf.len() + crypto.packet.local.tag_len(), 0);
-        partial_encode.finish(buf, &*crypto.header.local, Some((0, &*crypto.packet.local)));
+        partial_encode.finish(
+            buf,
+            &*crypto.header.local,
+            Some((packet_number, &*crypto.packet.local)),
+        );
         Transmit {
             destination: addresses.remote,
             ecn: None,
@@ -1075,7 +1274,14 @@ impl Endpoint {
         // Not all connections have known reset tokens
         debug_assert!(x >= self.index.connection_reset_tokens.0.len());
         // Not all connections have unique remotes, and 0-length CIDs might not be in use.
-        debug_assert!(x >= self.index.incoming_connection_remotes.len());
+        debug_assert!(
+            x >= self
+                .index
+                .incoming_connection_remotes
+                .values()
+                .filter(|route| matches!(route, RouteDatagramTo::Connection(_)))
+                .count()
+        );
         debug_assert!(x >= self.index.outgoing_connection_remotes.len());
         x
     }
@@ -1126,8 +1332,10 @@ impl fmt::Debug for Endpoint {
 /// Buffered Initial and 0-RTT messages for a pending incoming connection
 struct IncomingBuffer {
     server_config: Arc<ServerConfig>,
+    addresses: FourTuple,
     datagrams: Vec<DatagramConnectionEvent>,
     total_bytes: u64,
+    notify_on_datagram: bool,
 }
 
 /// Part of protocol state incoming datagrams can be routed to
@@ -1153,7 +1361,7 @@ struct ConnectionIndex {
     /// Identifies incoming connections with zero-length CIDs
     ///
     /// Uses a standard `HashMap` to protect against hash collision attacks.
-    incoming_connection_remotes: HashMap<FourTuple, ConnectionHandle>,
+    incoming_connection_remotes: HashMap<FourTuple, RouteDatagramTo>,
     /// Identifies outgoing connections with zero-length CIDs
     ///
     /// We don't yet support explicit source addresses for client connections, and zero-length CIDs
@@ -1232,8 +1440,8 @@ impl ConnectionIndex {
             return Some(route);
         }
         if datagram.dst_cid().is_empty() {
-            if let Some(&ch) = self.incoming_connection_remotes.get(addresses) {
-                return Some(RouteDatagramTo::Connection(ch));
+            if let Some(&route) = self.incoming_connection_remotes.get(addresses) {
+                return Some(route);
             }
             if let Some(&ch) = self.outgoing_connection_remotes.get(&addresses.remote) {
                 return Some(RouteDatagramTo::Connection(ch));
@@ -1294,6 +1502,11 @@ impl IndexMut<ConnectionHandle> for Slab<ConnectionMeta> {
 pub enum DatagramEvent {
     /// The datagram is redirected to its `Connection`
     ConnectionEvent(ConnectionHandle, ConnectionEvent),
+    /// New data was buffered for a staged accept that requested a notification
+    ///
+    /// The contained value identifies the pending accept and can be used to wake its exact waiter.
+    #[doc(hidden)]
+    IncomingData(usize),
     /// The datagram may result in starting a new `Connection`
     NewConnection(Incoming),
     /// Response generated directly by the endpoint
@@ -1443,6 +1656,296 @@ pub struct AcceptError {
     pub response: Option<Transmit>,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct InitialSendState {
+    next_packet_number: u64,
+    #[cfg(feature = "rustls-aws-lc-rs")]
+    bytes: u64,
+    #[cfg(feature = "rustls-aws-lc-rs")]
+    datagrams: u64,
+}
+
+/// State for reading a rustls QUIC ClientHello before choosing a server config.
+#[cfg(feature = "rustls-aws-lc-rs")]
+#[allow(unnameable_types)] // internal split-accept API
+pub struct RustlsAcceptor {
+    tls: crypto::rustls::Acceptor,
+    crypto_stream: Assembler,
+    processed_first_packet: bool,
+    processed_first_datagram_tail: bool,
+    rx_packet: u64,
+    authenticated_initials: ArrayRangeSet,
+    authenticated_initial_count: u64,
+    pending_initial_acks: ArrayRangeSet,
+    ack_pending: bool,
+}
+
+#[cfg(feature = "rustls-aws-lc-rs")]
+impl RustlsAcceptor {
+    /// Create a rustls acceptor for an incoming connection.
+    pub fn new(incoming: &Incoming) -> Result<Self, UnsupportedVersion> {
+        Ok(Self {
+            tls: crypto::rustls::Acceptor::new(incoming.packet.header.version)?,
+            crypto_stream: Assembler::new(),
+            processed_first_packet: false,
+            processed_first_datagram_tail: false,
+            rx_packet: 0,
+            authenticated_initials: ArrayRangeSet::new(),
+            authenticated_initial_count: 0,
+            pending_initial_acks: ArrayRangeSet::new(),
+            ack_pending: false,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_read_initial_payload(
+        &mut self,
+        payload: Bytes,
+        packet_number: u64,
+    ) -> Result<(), ConnectionError> {
+        let payload_len = payload.len();
+        self.read_initial_payload(payload, payload_len, usize::MAX, packet_number)?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_ack_pending(&self) -> bool {
+        self.ack_pending
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_read_initial_decode(
+        &mut self,
+        partial_decode: PartialDecode,
+        crypto: &Keys,
+        expected_src_cid: ConnectionId,
+        expected_token: Bytes,
+        expected_version: u32,
+    ) -> Result<bool, ConnectionError> {
+        Ok(self
+            .read_initial_decode(
+                partial_decode,
+                crypto,
+                usize::MAX,
+                expected_src_cid,
+                &expected_token,
+                expected_version,
+            )?
+            .is_some())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn read_initial_datagram(
+        &mut self,
+        first_decode: Option<PartialDecode>,
+        mut remaining: Option<BytesMut>,
+        crypto: &Keys,
+        crypto_buffer_size: usize,
+        cid_len: usize,
+        version: u32,
+        grease_quic_bit: bool,
+        expected_src_cid: ConnectionId,
+        expected_token: &Bytes,
+    ) -> Result<Option<RustlsAccepted>, ConnectionError> {
+        if let Some(partial_decode) = first_decode
+            && partial_decode.initial_header().is_some()
+            && let Some(accepted) = self.read_initial_decode(
+                partial_decode,
+                crypto,
+                crypto_buffer_size,
+                expected_src_cid,
+                expected_token,
+                version,
+            )?
+        {
+            return Ok(Some(accepted));
+        }
+
+        while let Some(data) = remaining {
+            let Ok((partial_decode, rest)) = PartialDecode::new(
+                data,
+                &FixedLengthConnectionIdParser::new(cid_len),
+                &[version],
+                grease_quic_bit,
+            ) else {
+                break;
+            };
+            remaining = rest;
+            if partial_decode.initial_header().is_some()
+                && let Some(accepted) = self.read_initial_decode(
+                    partial_decode,
+                    crypto,
+                    crypto_buffer_size,
+                    expected_src_cid,
+                    expected_token,
+                    version,
+                )?
+            {
+                return Ok(Some(accepted));
+            }
+        }
+
+        Ok(None)
+    }
+
+    fn read_initial_decode(
+        &mut self,
+        partial_decode: PartialDecode,
+        crypto: &Keys,
+        crypto_buffer_size: usize,
+        expected_src_cid: ConnectionId,
+        expected_token: &Bytes,
+        expected_version: u32,
+    ) -> Result<Option<RustlsAccepted>, ConnectionError> {
+        let Ok(packet) = partial_decode.finish(Some(&*crypto.header.remote)) else {
+            return Ok(None);
+        };
+        if !packet.reserved_bits_valid() {
+            return Ok(None);
+        }
+        let Header::Initial(header) = packet.header else {
+            return Ok(None);
+        };
+        if header.version != expected_version {
+            debug!(
+                version = header.version,
+                expected_version, "discarding staged Initial with mismatched version"
+            );
+            return Ok(None);
+        }
+        let packet_number = header.number.expand(self.rx_packet + 1);
+        let payload_len = packet.payload.len();
+        let mut payload = packet.payload;
+        if crypto
+            .packet
+            .remote
+            .decrypt(packet_number, &packet.header_data, &mut payload)
+            .is_err()
+        {
+            return Ok(None);
+        }
+        if header.src_cid != expected_src_cid {
+            debug!(
+                packet_number,
+                "discarding staged Initial with mismatched client connection ID"
+            );
+            return Ok(None);
+        }
+        if header.token != expected_token {
+            debug!(
+                packet_number,
+                "discarding staged Initial with mismatched Retry token"
+            );
+            return Ok(None);
+        }
+        if !self.authenticated_initials.insert_one(packet_number) {
+            debug!(packet_number, "discarding duplicate staged Initial");
+            return Ok(None);
+        }
+        self.authenticated_initial_count += 1;
+        self.rx_packet = self.rx_packet.max(packet_number);
+        self.read_authenticated_initial_payload(
+            payload.freeze(),
+            payload_len,
+            crypto_buffer_size,
+            packet_number,
+        )
+    }
+
+    fn read_initial_payload(
+        &mut self,
+        payload: Bytes,
+        payload_len: usize,
+        crypto_buffer_size: usize,
+        packet_number: u64,
+    ) -> Result<Option<RustlsAccepted>, ConnectionError> {
+        if !self.authenticated_initials.insert_one(packet_number) {
+            debug!(packet_number, "discarding duplicate staged Initial");
+            return Ok(None);
+        }
+        self.authenticated_initial_count += 1;
+        self.rx_packet = self.rx_packet.max(packet_number);
+        self.read_authenticated_initial_payload(
+            payload,
+            payload_len,
+            crypto_buffer_size,
+            packet_number,
+        )
+    }
+
+    fn read_authenticated_initial_payload(
+        &mut self,
+        payload: Bytes,
+        payload_len: usize,
+        crypto_buffer_size: usize,
+        packet_number: u64,
+    ) -> Result<Option<RustlsAccepted>, ConnectionError> {
+        let mut accepted = None;
+        let mut ack_eliciting = false;
+        for result in frame::Iter::new(payload)? {
+            let frame = result.map_err(TransportError::from)?;
+            ack_eliciting |= frame.is_ack_eliciting();
+            match frame {
+                frame::Frame::Crypto(frame) => {
+                    let end = frame.offset + frame.data.len() as u64;
+                    let max = end.saturating_sub(self.crypto_stream.bytes_read());
+                    if max > crypto_buffer_size as u64 {
+                        return Err(TransportError::CRYPTO_BUFFER_EXCEEDED("").into());
+                    }
+
+                    self.crypto_stream
+                        .insert(frame.offset, frame.data, payload_len)
+                        .map_err(|_| {
+                            TransportError::INTERNAL_ERROR("too many gaps in crypto stream buffer")
+                        })?;
+                    while accepted.is_none() {
+                        let Some(chunk) = self.crypto_stream.read(usize::MAX, true) else {
+                            break;
+                        };
+                        accepted = self.tls.read_hs(&chunk.bytes)?.map(|tls| RustlsAccepted {
+                            initial_crypto_offset: self.crypto_stream.bytes_read(),
+                            tls,
+                        });
+                    }
+                }
+                frame::Frame::Padding | frame::Frame::Ping | frame::Frame::Ack(_) => {}
+                frame::Frame::Close(frame::Close::Connection(reason)) => {
+                    return Err(ConnectionError::ConnectionClosed(reason));
+                }
+                frame => {
+                    let mut err =
+                        TransportError::PROTOCOL_VIOLATION("illegal frame type in handshake");
+                    err.frame = Some(frame.ty());
+                    return Err(err.into());
+                }
+            }
+        }
+
+        self.pending_initial_acks.insert_one(packet_number);
+        if self.pending_initial_acks.len() > MAX_ACK_BLOCKS {
+            self.pending_initial_acks.pop_min();
+        }
+        self.ack_pending |= ack_eliciting;
+        Ok(accepted)
+    }
+}
+
+/// A rustls ClientHello and the state required to continue the QUIC handshake.
+#[cfg(feature = "rustls-aws-lc-rs")]
+#[allow(unnameable_types)] // internal split-accept API
+pub struct RustlsAccepted {
+    tls: crypto::rustls::Accepted,
+    initial_crypto_offset: u64,
+}
+
+#[cfg(feature = "rustls-aws-lc-rs")]
+impl RustlsAccepted {
+    /// Get the rustls ClientHello for this connection.
+    pub fn client_hello(&self) -> rustls::server::ClientHello<'_> {
+        self.tls.client_hello()
+    }
+}
+
 /// An incoming connection whose acceptance has begun, see [`Endpoint::start_accept()`]
 ///
 /// Call [`accept()`](Self::accept) to construct the connection, and pass the result to
@@ -1458,10 +1961,18 @@ pub struct Accepting {
     ecn: Option<EcnCodepoint>,
     // Initial keys, retained to send a close if the handshake fails
     crypto: Keys,
+    #[cfg(feature = "rustls-aws-lc-rs")]
+    token: IncomingToken,
     // Inputs to connection construction
-    server_crypto: Arc<dyn crypto::ServerConfig>,
     params: TransportParameters,
     args: ConnectionArgs,
+    initial_sends: InitialSendState,
+    #[cfg(feature = "rustls-aws-lc-rs")]
+    last_activity: Instant,
+    #[cfg(feature = "rustls-aws-lc-rs")]
+    rustls_buffered_datagrams: usize,
+    #[cfg(feature = "rustls-aws-lc-rs")]
+    rustls_input: VecDeque<DatagramConnectionEvent>,
     guard: AcceptDropGuard,
 }
 
@@ -1472,6 +1983,23 @@ impl Accepting {
     /// access to the [`Endpoint`]. The result must be passed to [`Endpoint::finish_accept()`]
     /// whether or not the first packet was processed successfully.
     pub fn accept(self) -> Accepted {
+        let tls = self
+            .server_config()
+            .crypto
+            .clone()
+            .start_session(self.args.version, &self.params);
+        self.complete(
+            tls,
+            #[cfg(feature = "rustls-aws-lc-rs")]
+            None,
+        )
+    }
+
+    fn complete(
+        self,
+        tls: Box<dyn crypto::Session>,
+        #[cfg(feature = "rustls-aws-lc-rs")] initial_crypto_offset: Option<u64>,
+    ) -> Accepted {
         let Self {
             incoming_idx,
             packet_number,
@@ -1479,10 +2007,10 @@ impl Accepting {
             rest,
             ecn,
             crypto,
-            server_crypto,
-            params,
             args,
+            initial_sends,
             guard,
+            ..
         } = self;
         // Copy out what `finish_accept` needs before `args` is consumed
         let &ConnectionArgs {
@@ -1497,8 +2025,16 @@ impl Accepting {
         } = &args;
         let pref_addr_cid = args.side_args.pref_addr_cid();
 
-        let tls = server_crypto.start_session(version, &params);
         let mut conn = Connection::new(tls, args);
+        #[cfg(feature = "rustls-aws-lc-rs")]
+        if let Some(offset) = initial_crypto_offset {
+            conn.resume_initial_crypto(offset);
+            conn.seed_staged_initial_sends(
+                initial_sends.next_packet_number,
+                initial_sends.bytes,
+                initial_sends.datagrams,
+            );
+        }
         let result = conn
             .handle_first_packet(now, remote, ecn, packet_number, packet, rest)
             .map(|()| conn);
@@ -1512,9 +2048,202 @@ impl Accepting {
             version,
             src_cid,
             crypto,
+            initial_sends,
             result,
             guard,
         }
+    }
+
+    fn server_config(&self) -> &Arc<ServerConfig> {
+        match &self.args.side_args {
+            SideArgs::Server { server_config, .. } => server_config,
+            SideArgs::Client { .. } => unreachable!("accepting a client connection"),
+        }
+    }
+
+    #[cfg(feature = "rustls-aws-lc-rs")]
+    fn fail(self, cause: ConnectionError) -> Accepted {
+        let pref_addr_cid = self.args.side_args.pref_addr_cid();
+        Accepted {
+            incoming_idx: self.incoming_idx,
+            init_cid: self.args.init_cid,
+            loc_cid: self.args.loc_cid,
+            pref_addr_cid,
+            addresses: FourTuple {
+                remote: self.args.remote,
+                local_ip: self.args.local_ip,
+            },
+            version: self.args.version,
+            src_cid: self.args.rem_cid,
+            crypto: self.crypto,
+            initial_sends: self.initial_sends,
+            result: Err(cause),
+            guard: self.guard,
+        }
+    }
+
+    /// Identifier used to route datagrams and wake this exact pending accept.
+    #[doc(hidden)]
+    pub fn incoming_idx(&self) -> usize {
+        self.incoming_idx
+    }
+
+    /// Deadline imposed by the currently selected server config's idle timeout.
+    #[cfg(feature = "rustls-aws-lc-rs")]
+    #[doc(hidden)]
+    pub fn idle_timeout_deadline(&self) -> Option<Instant> {
+        let timeout = self.server_config().transport.max_idle_timeout?;
+        let millis = timeout.into_inner();
+        (millis != 0).then(|| self.last_activity + Duration::from_millis(millis))
+    }
+
+    #[cfg(feature = "rustls-aws-lc-rs")]
+    fn observe_authenticated_activity(
+        &mut self,
+        received_at: Instant,
+    ) -> Result<(), ConnectionError> {
+        if self
+            .idle_timeout_deadline()
+            .is_some_and(|deadline| received_at >= deadline)
+        {
+            return Err(ConnectionError::TimedOut);
+        }
+        self.last_activity = self.last_activity.max(received_at);
+        Ok(())
+    }
+
+    /// Authenticate newly buffered Initials, feed contiguous CRYPTO data to rustls, and encode an
+    /// optional ACK without holding the endpoint lock.
+    #[cfg(feature = "rustls-aws-lc-rs")]
+    #[doc(hidden)]
+    pub fn poll_rustls_acceptor(
+        &mut self,
+        acceptor: &mut RustlsAcceptor,
+        buf: &mut Vec<u8>,
+    ) -> Result<(Option<RustlsAccepted>, Option<Transmit>), ConnectionError> {
+        let crypto_buffer_size = self.server_config().transport.crypto_buffer_size;
+        let mut accepted = None;
+
+        if !acceptor.processed_first_packet {
+            acceptor.processed_first_packet = true;
+            let before = acceptor.authenticated_initial_count;
+            accepted = acceptor.read_initial_payload(
+                self.packet.payload.clone().freeze(),
+                self.packet.payload.len(),
+                crypto_buffer_size,
+                self.packet_number,
+            )?;
+            if acceptor.authenticated_initial_count != before {
+                self.observe_authenticated_activity(self.args.now)?;
+            }
+        }
+
+        if accepted.is_none() && !acceptor.processed_first_datagram_tail {
+            acceptor.processed_first_datagram_tail = true;
+            let before = acceptor.authenticated_initial_count;
+            accepted = acceptor.read_initial_datagram(
+                None,
+                self.rest.clone(),
+                &self.crypto,
+                crypto_buffer_size,
+                self.args.local_cid_len,
+                self.args.version,
+                self.args.endpoint_config.grease_quic_bit,
+                self.args.rem_cid,
+                &self.packet.header.token,
+            )?;
+            if acceptor.authenticated_initial_count != before {
+                self.observe_authenticated_activity(self.args.now)?;
+            }
+        }
+
+        while accepted.is_none() {
+            let Some(event) = self.rustls_input.pop_front() else {
+                break;
+            };
+            let before = acceptor.authenticated_initial_count;
+            let received_at = event.now;
+            accepted = acceptor.read_initial_datagram(
+                Some(event.first_decode),
+                event.remaining,
+                &self.crypto,
+                crypto_buffer_size,
+                self.args.local_cid_len,
+                self.args.version,
+                self.args.endpoint_config.grease_quic_bit,
+                self.args.rem_cid,
+                &self.packet.header.token,
+            )?;
+            if acceptor.authenticated_initial_count != before {
+                self.observe_authenticated_activity(received_at)?;
+            }
+        }
+
+        let response = self.poll_rustls_initial_ack(acceptor, buf);
+        Ok((accepted, response))
+    }
+
+    #[cfg(feature = "rustls-aws-lc-rs")]
+    fn poll_rustls_initial_ack(
+        &mut self,
+        acceptor: &mut RustlsAcceptor,
+        buf: &mut Vec<u8>,
+    ) -> Option<Transmit> {
+        if !acceptor.ack_pending || acceptor.pending_initial_acks.is_empty() {
+            return None;
+        }
+
+        let packet_number = self.initial_sends.next_packet_number;
+        self.initial_sends.next_packet_number += 1;
+        let header = Header::Initial(InitialHeader {
+            dst_cid: self.args.rem_cid,
+            src_cid: self.args.loc_cid,
+            number: PacketNumber::new(packet_number, 0),
+            token: Bytes::new(),
+            version: self.args.version,
+        });
+
+        let packet_start = buf.len();
+        let partial_encode = header.encode(buf);
+        frame::Ack::encode(0, &acceptor.pending_initial_acks, None, buf);
+        buf.resize(buf.len() + self.crypto.packet.local.tag_len(), 0);
+        partial_encode.finish(
+            buf,
+            &*self.crypto.header.local,
+            Some((packet_number, &*self.crypto.packet.local)),
+        );
+        acceptor.pending_initial_acks = ArrayRangeSet::new();
+        acceptor.ack_pending = false;
+
+        self.initial_sends.bytes = self
+            .initial_sends
+            .bytes
+            .saturating_add((buf.len() - packet_start) as u64);
+        self.initial_sends.datagrams = self.initial_sends.datagrams.saturating_add(1);
+
+        Some(Transmit {
+            destination: self.args.remote,
+            ecn: None,
+            size: buf.len(),
+            segment_size: None,
+            src_ip: self.args.local_ip,
+        })
+    }
+
+    /// Continue a split accept from a rustls handshake paused after ClientHello.
+    #[cfg(feature = "rustls-aws-lc-rs")]
+    #[doc(hidden)]
+    pub fn finish_from_rustls(self, accepted: RustlsAccepted) -> Accepted {
+        let tls = match self
+            .server_config()
+            .crypto
+            .clone()
+            .start_session_from_accepted(self.args.version, &self.params, accepted.tls)
+        {
+            Ok(tls) => tls,
+            Err(error) => return self.fail(error.into()),
+        };
+        self.complete(tls, Some(accepted.initial_crypto_offset))
     }
 }
 
@@ -1545,6 +2274,7 @@ pub struct Accepted {
     version: u32,
     src_cid: ConnectionId,
     crypto: Keys,
+    initial_sends: InitialSendState,
     result: Result<Connection, ConnectionError>,
     guard: AcceptDropGuard,
 }

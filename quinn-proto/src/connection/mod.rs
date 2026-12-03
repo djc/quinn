@@ -40,7 +40,7 @@ use crate::{
 mod ack_frequency;
 use ack_frequency::AckFrequencyState;
 
-mod assembler;
+pub(crate) mod assembler;
 pub use assembler::Chunk;
 
 mod cid_state;
@@ -69,6 +69,8 @@ mod send_buffer;
 
 mod sent_packets;
 mod spaces;
+#[cfg(feature = "rustls-aws-lc-rs")]
+pub(crate) use spaces::MAX_ACK_BLOCKS;
 #[cfg(fuzzing)]
 pub use spaces::Retransmits;
 #[cfg(not(fuzzing))]
@@ -1161,6 +1163,10 @@ impl Connection {
                 first_decode,
                 remaining,
             }) => {
+                if self.is_handshaking() && remote != self.path.remote {
+                    debug!("discarding packet with unexpected remote during handshake");
+                    return;
+                }
                 // If this packet could initiate a migration and we're a client or a server that
                 // forbids migration, drop the datagram. This could be relaxed to heuristically
                 // permit NAT-rebinding-like migration.
@@ -1362,6 +1368,26 @@ impl Connection {
     /// Get a session reference
     pub fn crypto_session(&self) -> &dyn crypto::Session {
         &*self.crypto
+    }
+
+    #[cfg(feature = "rustls-aws-lc-rs")]
+    pub(crate) fn resume_initial_crypto(&mut self, offset: u64) {
+        self.spaces[SpaceId::Initial].crypto_stream.skip_to(offset);
+        if self.crypto.handshake_data().is_some() {
+            self.events.push_back(Event::HandshakeDataReady);
+        }
+    }
+
+    #[cfg(feature = "rustls-aws-lc-rs")]
+    pub(crate) fn seed_staged_initial_sends(&mut self, next: u64, bytes: u64, datagrams: u64) {
+        let space = &mut self.spaces[SpaceId::Initial];
+        space.next_packet_number = space.next_packet_number.max(next);
+        self.path.total_sent = self.path.total_sent.saturating_add(bytes);
+        self.stats.udp_tx.datagrams = self.stats.udp_tx.datagrams.saturating_add(datagrams);
+        self.stats.udp_tx.bytes = self.stats.udp_tx.bytes.saturating_add(bytes);
+        self.stats.udp_tx.ios = self.stats.udp_tx.ios.saturating_add(datagrams);
+        self.stats.frame_tx.acks = self.stats.frame_tx.acks.saturating_add(datagrams);
+        self.stats.path.sent_packets = self.stats.path.sent_packets.saturating_add(datagrams);
     }
 
     /// Whether the connection is in the process of being established
@@ -2389,6 +2415,38 @@ impl Connection {
         if self.is_handshaking() && remote != self.path.remote {
             debug!("discarding packet with unexpected remote during handshake");
             return;
+        }
+
+        if self.side.is_server()
+            && let Some(Packet {
+                header: Header::Initial(header),
+                ..
+            }) = packet.as_ref()
+        {
+            if header.version != self.version {
+                debug!(
+                    version = header.version,
+                    expected = self.version,
+                    "discarding Initial with unexpected version"
+                );
+                return;
+            }
+            if let State::Handshake(handshake) = &self.state {
+                if header.token != handshake.expected_token {
+                    // Initial packets can be spoofed, so discard rather than killing the
+                    // connection.
+                    warn!("discarding Initial with invalid retry token");
+                    return;
+                }
+                if handshake.rem_cid_set && header.src_cid != self.rem_handshake_cid {
+                    debug!(
+                        expected = %self.rem_handshake_cid,
+                        actual = %header.src_cid,
+                        "discarding Initial with mismatched remote CID"
+                    );
+                    return;
+                }
+            }
         }
 
         let was_closed = self.state.is_closed();

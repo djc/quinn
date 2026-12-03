@@ -142,6 +142,19 @@ pub trait ServerConfig: Send + Sync {
         version: u32,
         params: &TransportParameters,
     ) -> Box<dyn Session>;
+
+    /// Continue a server session after rustls has read the ClientHello.
+    #[cfg(feature = "rustls-aws-lc-rs")]
+    fn start_session_from_accepted(
+        self: Arc<Self>,
+        _version: u32,
+        _params: &TransportParameters,
+        _accepted: rustls::Accepted,
+    ) -> Result<Box<dyn Session>, TransportError> {
+        Err(TransportError::INTERNAL_ERROR(
+            "server crypto config does not support rustls acceptor",
+        ))
+    }
 }
 
 /// Keys used to protect packet payloads
