@@ -17,6 +17,9 @@ use crate::{
     transport_parameters::TransportParameters,
 };
 
+#[doc(inline)]
+pub use crate::packet::SpaceId;
+
 /// Cryptography interface based on *ring*
 #[cfg(any(feature = "aws-lc-rs", feature = "ring"))]
 pub(crate) mod ring_like;
@@ -54,13 +57,13 @@ pub trait Session: Send + Sync + 'static {
 
     /// Read bytes of handshake data
     ///
-    /// This should be called with the contents of `CRYPTO` frames. If it returns `Ok`, the
-    /// caller should call `write_handshake()` to check if the crypto protocol has anything
-    /// to send to the peer. This method will only return `true` the first time that
-    /// handshake data is available. Future calls will always return false.
+    /// This should be called with the contents of `CRYPTO` frames and the packet number space
+    /// they arrived in. If it returns `Ok`, call `write_handshake()` to check for outgoing
+    /// handshake data. This method returns `true` only the first time that handshake data
+    /// is available.
     ///
     /// On success, returns `true` iff `self.handshake_data()` has been populated.
-    fn read_handshake(&mut self, buf: &[u8]) -> Result<bool, TransportError>;
+    fn read_handshake(&mut self, space: SpaceId, buf: &[u8]) -> Result<bool, TransportError>;
 
     /// The peer's QUIC transport parameters
     ///
