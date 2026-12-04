@@ -546,9 +546,10 @@ impl AckFrequencyConfig {
     /// immediately acknowledges any packets that are received out of order (this is also the
     /// behavior when the extension is disabled).
     ///
-    /// It is recommended to set this value to [`TransportConfig::packet_threshold`] minus one.
-    /// Since the default value for [`TransportConfig::packet_threshold`] is 3, this value defaults
-    /// to 2.
+    /// It is recommended to set this value to [`TransportConfig::packet_threshold`], as section 9
+    /// of the draft advises. A smaller value makes the peer send an immediate ACK before the lost
+    /// packet can be declared lost, and a larger value delays loss detection. Since the default
+    /// value for [`TransportConfig::packet_threshold`] is 3, this value defaults to 3.
     pub fn reordering_threshold(&mut self, value: VarInt) -> &mut Self {
         self.reordering_threshold = value;
         self
@@ -560,7 +561,7 @@ impl Default for AckFrequencyConfig {
         Self {
             ack_eliciting_threshold: VarInt(1),
             max_ack_delay: None,
-            reordering_threshold: VarInt(2),
+            reordering_threshold: VarInt(3),
         }
     }
 }
