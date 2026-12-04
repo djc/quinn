@@ -199,6 +199,8 @@ pub struct Connection {
     timers: TimerTable,
     /// Number of packets received which could not be authenticated
     authentication_failures: u64,
+    /// Packets that arrived before their keys, to be processed once those keys are available
+    undecryptable: Vec<UndecryptablePacket>,
     /// Why the connection was lost, if it has been
     error: Option<ConnectionError>,
     /// Identifies Data-space packet numbers to skip. Not used in earlier spaces.
@@ -326,6 +328,7 @@ impl Connection {
             },
             timers: TimerTable::default(),
             authentication_failures: 0,
+            undecryptable: Vec::new(),
             error: None,
             #[cfg(test)]
             packet_number_filter: match config.deterministic_packet_numbers {
@@ -2265,6 +2268,22 @@ impl Connection {
         ecn: Option<EcnCodepoint>,
         partial_decode: PartialDecode,
     ) {
+        // Keep packets that a reordered server flight brings ahead of their keys
+        if self.side.is_client()
+            && partial_decode
+                .space()
+                .is_some_and(|space| space > self.highest_space)
+            && self.undecryptable.len() < MAX_UNDECRYPTABLE_PACKETS
+        {
+            trace!("buffering packet that arrived before its keys");
+            self.undecryptable.push(UndecryptablePacket {
+                remote,
+                ecn,
+                packet: partial_decode,
+            });
+            return;
+        }
+
         if let Some(decoded) = packet_crypto::unprotect_header(
             partial_decode,
             &self.spaces,
@@ -2273,6 +2292,14 @@ impl Connection {
             self.peer_params.stateless_reset_token,
         ) {
             self.handle_packet(now, remote, ecn, decoded.packet, decoded.stateless_reset);
+        }
+
+        // The packet just handled may have brought keys
+        for early in mem::take(&mut self.undecryptable) {
+            match early.packet.space().cmp(&Some(self.highest_space)) {
+                cmp::Ordering::Greater => self.undecryptable.push(early),
+                _ => self.handle_decode(now, early.remote, early.ecn, early.packet),
+            }
         }
     }
 
@@ -4102,8 +4129,18 @@ fn get_max_ack_delay(params: &TransportParameters) -> Duration {
     Duration::from_micros(params.max_ack_delay.0 * 1000)
 }
 
+/// A packet received before the keys of its packet number space were available
+struct UndecryptablePacket {
+    remote: SocketAddr,
+    ecn: Option<EcnCodepoint>,
+    packet: PartialDecode,
+}
+
 // Prevents overflow and improves behavior in extreme circumstances
 const MAX_BACKOFF_EXPONENT: u32 = 16;
+
+/// Maximum number of packets buffered until the keys of their packet number space are available
+const MAX_UNDECRYPTABLE_PACKETS: usize = 4;
 
 /// Minimal remaining size to allow packet coalescing, excluding cryptographic tag
 ///
