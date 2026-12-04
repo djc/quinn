@@ -4421,10 +4421,10 @@ fn ack_frequency_ack_sent_after_reordered_packets_above_threshold() {
     pair.client_conn_mut(client_ch).ping();
     pair.drive_client();
 
-    // Send and lose two ack-eliciting packets
+    // Send and lose three ack-eliciting packets
     pair.time += Duration::from_millis(5);
     pair.mtu = 0;
-    for _ in 0..2 {
+    for _ in 0..3 {
         pair.client_conn_mut(client_ch).ping();
         pair.drive_client();
     }
@@ -4461,6 +4461,51 @@ fn ack_frequency_ack_sent_after_reordered_packets_above_threshold() {
         server_stats_after.frame_tx.acks - server_stats_before.frame_tx.acks,
         1
     );
+}
+
+/// Verify that the immediate ACK on a gap lets the sender declare the loss by its packet threshold
+#[test]
+fn ack_frequency_immediate_ack_declares_the_loss() {
+    let _guard = subscribe();
+    let mut client_config = client_config_with_deterministic_pns();
+    let mut ack_freq_config = AckFrequencyConfig::default();
+    ack_freq_config
+        .ack_eliciting_threshold(10u32.into())
+        .max_ack_delay(Some(Duration::from_millis(200)));
+    Arc::get_mut(&mut client_config.transport)
+        .unwrap()
+        .ack_frequency_config(Some(ack_freq_config))
+        .time_threshold(100.0) // Leave the loss to the packet threshold
+        .mtu_discovery_config(None)
+        .initial_rtt(Duration::from_millis(10));
+    let mut pair = Pair::default_with_deterministic_pns();
+    pair.latency = Duration::from_millis(10);
+    let (client_ch, _) = pair.connect_with(client_config);
+    pair.drive();
+    for _ in 0..3 {
+        pair.client_conn_mut(client_ch).ping();
+        pair.drive();
+    }
+    let lost_before = pair.client_conn_mut(client_ch).stats().path.lost_packets;
+
+    // Send and lose one ack-eliciting packet, then send three more, 1 ms apart so the server
+    // receives them one at a time
+    pair.mtu = 0;
+    pair.client_conn_mut(client_ch).ping();
+    pair.drive_client();
+    pair.mtu = DEFAULT_MTU;
+    for _ in 0..3 {
+        pair.time += Duration::from_millis(1);
+        pair.client_conn_mut(client_ch).ping();
+        pair.drive_client();
+    }
+
+    // Deliver the packets and the immediate ACK, before the delayed ACK of the server, which its
+    // max_ack_delay of 25 ms (the requested delay clamped to the RTT) sends 45 ms from now
+    let deadline = pair.time + Duration::from_millis(30);
+    while pair.time < deadline && pair.step() {}
+    let lost = pair.client_conn_mut(client_ch).stats().path.lost_packets - lost_before;
+    assert_eq!(lost, 1);
 }
 
 #[test]
