@@ -535,7 +535,7 @@ impl BbrConfig {
 impl Default for BbrConfig {
     fn default() -> Self {
         Self {
-            initial_window: K_MAX_INITIAL_CONGESTION_WINDOW * BASE_DATAGRAM_SIZE,
+            initial_window: 14720.clamp(2 * BASE_DATAGRAM_SIZE, 10 * BASE_DATAGRAM_SIZE),
         }
     }
 }
@@ -648,9 +648,6 @@ const K_PACING_GAIN: [f32; 8] = [1.25, 0.75, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
 const K_STARTUP_GROWTH_TARGET: f32 = 1.25;
 const K_ROUND_TRIPS_WITHOUT_GROWTH_BEFORE_EXITING_STARTUP: u8 = 3;
 
-// Do not allow initial congestion window to be greater than 200 packets.
-const K_MAX_INITIAL_CONGESTION_WINDOW: u64 = 200;
-
 const PROBE_RTT_BASED_ON_BDP: bool = true;
 const DRAIN_TO_TARGET: bool = true;
 
@@ -674,5 +671,11 @@ mod tests {
             .on_ack(start + interval * 3, start + interval, 1200, 0, false);
 
         assert_eq!(bbr.metrics().bandwidth_estimate, Some(960_000));
+    }
+
+    #[test]
+    fn default_initial_window_matches_rfc9002() {
+        let bbr = Bbr::new(Arc::new(BbrConfig::default()), BASE_DATAGRAM_SIZE as u16);
+        assert_eq!(bbr.window(), 10 * BASE_DATAGRAM_SIZE);
     }
 }
