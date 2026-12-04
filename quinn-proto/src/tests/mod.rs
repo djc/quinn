@@ -2970,6 +2970,37 @@ fn handshake_1rtt_handling() {
 }
 
 #[test]
+fn handshake_packet_before_initial() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let client_ch = pair.begin_connect(client_config());
+    pair.drive_client();
+    pair.drive_server();
+    let server_ch = pair.server.assert_accept();
+
+    // The server's first flight is one datagram: an Initial packet and a Handshake packet.
+    // Deliver the Handshake packet first, in a datagram of its own.
+    let (time, ecn, mut initial) = pair.client.inbound.pop_front().unwrap();
+    let (first, _) = PartialDecode::new(
+        initial.clone(),
+        &FixedLengthConnectionIdParser::new(0),
+        DEFAULT_SUPPORTED_VERSIONS,
+        true,
+    )
+    .unwrap();
+    assert!(first.is_initial());
+    let handshake = initial.split_off(first.len());
+    pair.client.inbound.push_front((time, ecn, initial));
+    pair.client.inbound.push_front((time, ecn, handshake));
+    pair.drive();
+
+    // The client kept the Handshake packet until the Initial packet had brought its keys, so
+    // the server did not have to retransmit it.
+    assert!(!pair.client_conn_mut(client_ch).is_handshaking());
+    assert_eq!(pair.server_conn_mut(server_ch).stats().path.lost_packets, 0);
+}
+
+#[test]
 fn stop_before_finish() {
     let _guard = subscribe();
     let mut pair = Pair::default();
