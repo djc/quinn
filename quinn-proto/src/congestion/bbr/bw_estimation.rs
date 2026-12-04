@@ -84,9 +84,11 @@ impl BandwidthEstimation {
         if window_duration_ns == 0 {
             return None;
         }
-        let b_ns = bytes * 1_000_000_000;
-        let bytes_per_second = b_ns / (window_duration_ns as u64);
-        Some(bytes_per_second)
+        let bytes_per_second = bytes as u128 * 1_000_000_000 / window_duration_ns;
+        Some(match bytes_per_second > u64::MAX as u128 {
+            true => u64::MAX,
+            false => bytes_per_second as u64,
+        })
     }
 }
 
