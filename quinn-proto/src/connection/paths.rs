@@ -60,13 +60,15 @@ impl PathData {
         allow_mtud: bool,
         peer_max_udp_payload_size: Option<u16>,
         generation: u64,
+        congestion_seed: u64,
         now: Instant,
         config: &TransportConfig,
     ) -> Self {
-        let congestion = config
-            .congestion_controller_factory
-            .clone()
-            .build(now, config.get_initial_mtu());
+        let congestion = config.congestion_controller_factory.clone().build_seeded(
+            now,
+            config.get_initial_mtu(),
+            congestion_seed,
+        );
         Self {
             remote,
             rtt: RttEstimator::new(config.initial_rtt),
@@ -146,12 +148,13 @@ impl PathData {
     /// Resets RTT, congestion control, pacing and MTU states.
     ///
     /// This is useful when it is known the underlying path has changed.
-    pub(super) fn reset(&mut self, now: Instant, config: &TransportConfig) {
+    pub(super) fn reset(&mut self, congestion_seed: u64, now: Instant, config: &TransportConfig) {
         self.rtt = RttEstimator::new(config.initial_rtt);
-        self.congestion = config
-            .congestion_controller_factory
-            .clone()
-            .build(now, config.get_initial_mtu());
+        self.congestion = config.congestion_controller_factory.clone().build_seeded(
+            now,
+            config.get_initial_mtu(),
+            congestion_seed,
+        );
         self.mtud.reset(config.get_initial_mtu(), config.min_mtu);
         self.pacing = Pacer::new(
             self.rtt.get(),
@@ -489,7 +492,7 @@ mod tests {
         let now = Instant::now();
         let config = TransportConfig::default();
         let remote = "203.0.113.1:4433".parse().unwrap();
-        let mut path = PathData::new(remote, true, None, 0, now, &config);
+        let mut path = PathData::new(remote, true, None, 0, 0, now, &config);
         let mtu = path.current_mtu();
         let window = path.congestion.window();
 
@@ -509,7 +512,7 @@ mod tests {
                 .is_some()
         );
 
-        path.reset(now, &config);
+        path.reset(0, now, &config);
 
         assert_eq!(
             path.pacing.delay(
