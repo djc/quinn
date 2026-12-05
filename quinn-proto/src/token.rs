@@ -78,18 +78,40 @@ impl TokenLog for NoneTokenLog {
 /// Responsible for storing validation tokens received from servers and retrieving them for use in
 /// subsequent connections
 pub trait TokenStore: Send + Sync {
-    /// Potentially store a token for later one-time use
+    /// Potentially store a QUIC version 1 token for later one-time use
     ///
     /// Called when a NEW_TOKEN frame is received from the server.
     fn insert(&self, server_name: &str, token: Bytes);
 
-    /// Try to find and take a token that was stored with the given server name
+    /// Try to find and take a QUIC version 1 token for the given server name
     ///
     /// The same token must never be returned from `take` twice, as doing so can be used to
     /// de-anonymize a client's traffic.
     ///
     /// Called when trying to connect to a server. It is always ok for this to return `None`.
     fn take(&self, server_name: &str) -> Option<Bytes>;
+
+    /// Potentially store a token for later one-time use with the given server name and version
+    ///
+    /// By default, QUIC version 1 tokens are passed to [`Self::insert`].
+    fn insert_for_version(&self, server_name: &str, version: u32, token: Bytes) {
+        if version == 1 {
+            self.insert(server_name, token);
+        }
+    }
+
+    /// Try to find and take a token stored with the given server name and version
+    ///
+    /// Implementations must only return tokens stored for the requested version and must never
+    /// return the same token twice. By default, only QUIC version 1 can retrieve tokens, through
+    /// [`Self::take`].
+    fn take_for_version(&self, server_name: &str, version: u32) -> Option<Bytes> {
+        if version == 1 {
+            self.take(server_name)
+        } else {
+            None
+        }
+    }
 }
 
 /// Null implementation of [`TokenStore`], which does not store any tokens
@@ -138,12 +160,12 @@ impl IncomingToken {
         //
         // > If the token is invalid, then the server SHOULD proceed as if the client did not have
         // > a validated address, including potentially sending a Retry packet.
-        let Some(retry) = Token::decode(&*server_config.token_key, &header.token) else {
+        let Some(token) = Token::decode(&*server_config.token_key, &header.token) else {
             return Ok(unvalidated);
         };
 
         // Validate token, then convert into Self
-        match retry.payload {
+        match token.payload {
             TokenPayload::Retry {
                 address,
                 orig_dst_cid,
@@ -162,8 +184,12 @@ impl IncomingToken {
                     validated: true,
                 })
             }
-            TokenPayload::Validation { ip, issued } => {
-                if ip != remote_address.ip() {
+            TokenPayload::Validation {
+                ip,
+                issued,
+                version,
+            } => {
+                if version != header.version || ip != remote_address.ip() {
                     return Ok(unvalidated);
                 }
                 if issued + server_config.validation_token.lifetime
@@ -174,7 +200,7 @@ impl IncomingToken {
                 if server_config
                     .validation_token
                     .log
-                    .check_and_insert(retry.nonce, issued, server_config.validation_token.lifetime)
+                    .check_and_insert(token.nonce, issued, server_config.validation_token.lifetime)
                     .is_err()
                 {
                     return Ok(unvalidated);
@@ -228,8 +254,18 @@ impl Token {
                 orig_dst_cid.encode_long(&mut buf);
                 encode_unix_secs(&mut buf, issued);
             }
-            TokenPayload::Validation { ip, issued } => {
-                buf.put_u8(TokenType::Validation as u8);
+            TokenPayload::Validation {
+                ip,
+                issued,
+                version,
+            } => {
+                if version == 1 {
+                    // Keep the QUIC v1 format for servers that share a token key.
+                    buf.put_u8(TokenType::ValidationV1 as u8);
+                } else {
+                    buf.put_u8(TokenType::VersionedValidation as u8);
+                    buf.put_u32(version);
+                }
                 encode_ip(&mut buf, ip);
                 encode_unix_secs(&mut buf, issued);
             }
@@ -264,10 +300,17 @@ impl Token {
                 orig_dst_cid: ConnectionId::decode_long(&mut reader)?,
                 issued: decode_unix_secs(&mut reader)?,
             },
-            TokenType::Validation => TokenPayload::Validation {
-                ip: decode_ip(&mut reader)?,
-                issued: decode_unix_secs(&mut reader)?,
-            },
+            ty @ (TokenType::ValidationV1 | TokenType::VersionedValidation) => {
+                let version = match ty {
+                    TokenType::ValidationV1 => 1,
+                    _ => (&mut reader).get::<u32>().ok()?,
+                };
+                TokenPayload::Validation {
+                    ip: decode_ip(&mut reader)?,
+                    issued: decode_unix_secs(&mut reader)?,
+                    version,
+                }
+            }
         };
 
         if !reader.is_empty() {
@@ -296,6 +339,8 @@ pub(crate) enum TokenPayload {
         ip: IpAddr,
         /// The time at which this token was issued
         issued: SystemTime,
+        /// The QUIC version of the connection that issued the token
+        version: u32,
     },
 }
 
@@ -304,13 +349,16 @@ pub(crate) enum TokenPayload {
 #[repr(u8)]
 enum TokenType {
     Retry = 0,
-    Validation = 1,
+    ValidationV1 = 1,
+    VersionedValidation = 2,
 }
 
 impl TokenType {
     fn from_byte(n: u8) -> Option<Self> {
         use TokenType::*;
-        [Retry, Validation].into_iter().find(|ty| *ty as u8 == n)
+        [Retry, ValidationV1, VersionedValidation]
+            .into_iter()
+            .find(|ty| *ty as u8 == n)
     }
 }
 
@@ -465,20 +513,25 @@ mod test {
         let ip_1 = Ipv6Addr::LOCALHOST.into();
         let issued_1 = UNIX_EPOCH + Duration::from_secs(42); // Fractional seconds would be lost
 
-        let payload_1 = TokenPayload::Validation {
-            ip: ip_1,
-            issued: issued_1,
-        };
-        let TokenPayload::Validation {
-            ip: ip_2,
-            issued: issued_2,
-        } = token_round_trip(payload_1)
-        else {
-            panic!("token decoded as wrong variant");
-        };
+        for version in [1, crate::QUIC_VERSION_2] {
+            let payload_1 = TokenPayload::Validation {
+                ip: ip_1,
+                issued: issued_1,
+                version,
+            };
+            let TokenPayload::Validation {
+                ip: ip_2,
+                issued: issued_2,
+                version: decoded_version,
+            } = token_round_trip(payload_1)
+            else {
+                panic!("token decoded as wrong variant");
+            };
 
-        assert_eq!(ip_1, ip_2);
-        assert_eq!(issued_1, issued_2);
+            assert_eq!(ip_1, ip_2);
+            assert_eq!(issued_1, issued_2);
+            assert_eq!(version, decoded_version);
+        }
     }
 
     #[test]

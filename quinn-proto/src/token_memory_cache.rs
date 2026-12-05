@@ -13,6 +13,9 @@ use crate::token::TokenStore;
 
 /// `TokenStore` implementation that stores up to `N` tokens per server name for up to a
 /// limited number of server names, in-memory
+///
+/// The per-server limit is shared across versions. Tokens are only retrieved for the version
+/// they were stored with.
 #[derive(Debug)]
 pub struct TokenMemoryCache(Mutex<State>);
 
@@ -28,13 +31,21 @@ impl TokenMemoryCache {
 
 impl TokenStore for TokenMemoryCache {
     fn insert(&self, server_name: &str, token: Bytes) {
-        trace!(%server_name, "storing token");
-        self.0.lock().unwrap().store(server_name, token)
+        self.insert_for_version(server_name, 1, token);
     }
 
     fn take(&self, server_name: &str) -> Option<Bytes> {
-        let token = self.0.lock().unwrap().take(server_name);
-        trace!(%server_name, found=%token.is_some(), "taking token");
+        self.take_for_version(server_name, 1)
+    }
+
+    fn insert_for_version(&self, server_name: &str, version: u32, token: Bytes) {
+        trace!(%server_name, version, "storing token");
+        self.0.lock().unwrap().store(server_name, version, token);
+    }
+
+    fn take_for_version(&self, server_name: &str, version: u32) -> Option<Bytes> {
+        let token = self.0.lock().unwrap().take(server_name, version);
+        trace!(%server_name, version, found=%token.is_some(), "taking token");
         token
     }
 }
@@ -66,7 +77,7 @@ impl State {
         }
     }
 
-    fn store(&mut self, server_name: &str, token: Bytes) {
+    fn store(&mut self, server_name: &str, version: u32, token: Bytes) {
         if self.max_server_names == 0 {
             // the rest of this method assumes that we can always insert a new entry so long as
             // we're willing to evict a pre-existing entry. thus, an entry limit of 0 is an edge
@@ -89,7 +100,7 @@ impl State {
                     debug_assert!(tokens.len() == self.max_tokens_per_server);
                     tokens.pop_front().unwrap();
                 }
-                tokens.push_back(token);
+                tokens.push_back((version, token));
             }
             hash_map::Entry::Vacant(hmap_entry) => {
                 // key does not yet exist, create a new one, evicting the oldest if necessary
@@ -101,7 +112,10 @@ impl State {
                     None
                 };
 
-                hmap_entry.insert(self.lru.insert(CacheEntry::new(server_name, token)));
+                hmap_entry.insert(
+                    self.lru
+                        .insert(CacheEntry::new(server_name, version, token)),
+                );
 
                 // for borrowing reasons, we must defer removing the evicted hmap entry to here
                 if let Some(removed_slot) = removed_key {
@@ -112,13 +126,17 @@ impl State {
         };
     }
 
-    fn take(&mut self, server_name: &str) -> Option<Bytes> {
+    fn take(&mut self, server_name: &str, version: u32) -> Option<Bytes> {
         let slab_key = *self.lookup.get(server_name)?;
+        let position = self
+            .lru
+            .peek(slab_key)
+            .tokens
+            .iter()
+            .position(|(stored_version, _)| *stored_version == version)?;
 
-        // pop from entry's token queue
         let entry = self.lru.get_mut(slab_key);
-        // unwrap safety: we never leave tokens empty
-        let token = entry.tokens.pop_front().unwrap();
+        let (_, token) = entry.tokens.remove(position).unwrap();
 
         if entry.tokens.is_empty() {
             // token stack emptied, remove entry
@@ -135,14 +153,14 @@ impl State {
 struct CacheEntry {
     server_name: Arc<str>,
     // invariant: tokens is never empty
-    tokens: VecDeque<Bytes>,
+    tokens: VecDeque<(u32, Bytes)>,
 }
 
 impl CacheEntry {
     /// Construct with a single token
-    fn new(server_name: Arc<str>, token: Bytes) -> Self {
+    fn new(server_name: Arc<str>, version: u32, token: Bytes) -> Self {
         let mut tokens = VecDeque::new();
-        tokens.push_back(token);
+        tokens.push_back((version, token));
         Self {
             server_name,
             tokens,

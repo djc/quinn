@@ -281,7 +281,7 @@ impl Connection {
             } => *version_retry_from,
             SideArgs::Server { .. } => None,
         };
-        let connection_side = ConnectionSide::from(side_args);
+        let connection_side = ConnectionSide::new(side_args, version);
         let side = connection_side.side();
         let initial_space = PacketSpace {
             crypto: Some(crypto.initial_keys(init_cid, side)),
@@ -3240,7 +3240,7 @@ impl Connection {
                         return Err(TransportError::FRAME_ENCODING_ERROR("empty token"));
                     }
                     trace!("got new token");
-                    token_store.insert(server_name, token);
+                    token_store.insert_for_version(server_name, self.version, token);
                 }
                 Frame::Datagram(datagram) => {
                     // The transport parameter limits the encoded frame size, not its heap usage.
@@ -3665,6 +3665,7 @@ impl Connection {
                 TokenPayload::Validation {
                     ip: remote_addr.ip(),
                     issued: server_config.time_source.now(),
+                    version: self.version,
                 },
                 &mut self.rng,
             );
@@ -4155,10 +4156,8 @@ impl ConnectionSide {
             Self::Server { .. } => Side::Server,
         }
     }
-}
 
-impl From<SideArgs> for ConnectionSide {
-    fn from(side: SideArgs) -> Self {
+    fn new(side: SideArgs, version: u32) -> Self {
         match side {
             SideArgs::Client {
                 token_store,
@@ -4166,7 +4165,9 @@ impl From<SideArgs> for ConnectionSide {
                 version_retry_from,
             } => Self::Client {
                 token: if version_retry_from.is_none() {
-                    token_store.take(&server_name).unwrap_or_default()
+                    token_store
+                        .take_for_version(&server_name, version)
+                        .unwrap_or_default()
                 } else {
                     Bytes::new()
                 },

@@ -3,6 +3,7 @@
 use std::io::Cursor;
 
 use super::*;
+use crate::TokenMemoryCache;
 use crate::packet::{FixedLengthConnectionIdParser, ProtectedHeader};
 
 #[test]
@@ -309,6 +310,201 @@ fn retry_then_use_token() {
     assert_eq!(pair.client.known_cids(), 0);
     assert_eq!(pair.server.known_connections(), 0);
     assert_eq!(pair.server.known_cids(), 0);
+}
+
+#[test]
+fn quic_versioned_token_same_version_and_cross_version_cache_miss() {
+    let _guard = subscribe();
+    for (first, second) in [(1, QUIC_VERSION_2), (QUIC_VERSION_2, 1)] {
+        let mut pair = versioned_token_pair();
+        let mut config = client_config();
+        config.version(first);
+        assert_incoming_token_validation(&mut pair, false);
+        connect_for_token(&mut pair, config.clone());
+
+        config.version(second);
+        connect_for_token(&mut pair, config.clone());
+
+        // The second connection must leave the sole cached token of the first version available.
+        config.version(first);
+        assert_incoming_token_validation(&mut pair, true);
+        pair.connect_with(config);
+    }
+}
+
+#[test]
+fn quic_versioned_token_server_rejects_mismatched_version() {
+    let _guard = subscribe();
+    for (issued_version, other_version) in [(1, QUIC_VERSION_2), (QUIC_VERSION_2, 1)] {
+        let mut pair = versioned_token_pair();
+        let cache = Arc::new(TokenMemoryCache::default());
+        let mut config = client_config();
+        config.token_store(cache.clone());
+        config.version(issued_version);
+        connect_for_token(&mut pair, config.clone());
+
+        // Supply a token in the wrong version's cache entry to exercise server validation.
+        let token = cache.take_for_version("localhost", issued_version).unwrap();
+        cache.insert_for_version("localhost", other_version, token.clone());
+        config.version(other_version);
+        assert_incoming_token_validation(&mut pair, false);
+        connect_for_token(&mut pair, config.clone());
+
+        // An address validation attempt under a different version must not consume the token.
+        cache.insert_for_version("localhost", issued_version, token);
+        config.version(issued_version);
+        assert_incoming_token_validation(&mut pair, true);
+        pair.connect_with(config);
+    }
+}
+
+#[test]
+fn quic_versioned_token_legacy_store() {
+    #[derive(Default)]
+    struct LegacyStore(TokenMemoryCache);
+
+    impl TokenStore for LegacyStore {
+        fn insert(&self, server_name: &str, token: Bytes) {
+            self.0.insert(server_name, token);
+        }
+
+        fn take(&self, server_name: &str) -> Option<Bytes> {
+            self.0.take(server_name)
+        }
+    }
+
+    let _guard = subscribe();
+    let mut pair = versioned_token_pair();
+    let mut config = client_config();
+    config.token_store(Arc::new(LegacyStore::default()));
+    assert_incoming_token_validation(&mut pair, false);
+    connect_for_token(&mut pair, config.clone());
+
+    config.version(QUIC_VERSION_2);
+    connect_for_token(&mut pair, config.clone());
+    connect_for_token(&mut pair, config.clone());
+
+    config.version(1);
+    assert_incoming_token_validation(&mut pair, true);
+    pair.connect_with(config);
+}
+
+#[test]
+fn quic_versioned_token_incompatible_vn() {
+    let _guard = subscribe();
+    for (original, negotiated) in [(1, QUIC_VERSION_2), (QUIC_VERSION_2, 1)] {
+        let mut server_config = server_config();
+        server_config.validation_token.sent(1);
+        let mut pair = version_negotiation_pair(&[negotiated], server_config);
+        assert_incoming_token_validation(&mut pair, false);
+
+        let cache = Arc::new(TokenMemoryCache::default());
+        let original_token = Bytes::from_static(b"original version");
+        let cached_token = Bytes::from_static(b"negotiated version");
+        cache.insert_for_version("localhost", original, original_token.clone());
+        cache.insert_for_version("localhost", negotiated, cached_token.clone());
+        let mut config = client_config();
+        config.token_store(cache.clone());
+        config.version(original);
+
+        let client = pair.begin_connect(config.clone());
+        pair.drive_client();
+        assert_eq!(
+            initial_token(&pair.server.inbound[0].2),
+            (original, original_token.as_ref())
+        );
+        pair.drive_server();
+        pair.server.assert_no_accept();
+        pair.drive_client();
+        assert_eq!(
+            initial_token(&pair.server.inbound[0].2),
+            (negotiated, &[][..])
+        );
+
+        pair.drive();
+        let server = pair.server.assert_accept();
+        pair.finish_connect(client, server);
+        close_after_token(&mut pair, client);
+
+        assert!(cache.take_for_version("localhost", original).is_none());
+        assert_eq!(
+            cache.take_for_version("localhost", negotiated),
+            Some(cached_token)
+        );
+        config.version(negotiated);
+        assert_incoming_token_validation(&mut pair, true);
+        pair.connect_with(config);
+    }
+}
+
+fn initial_token(datagram: &[u8]) -> (u32, &[u8]) {
+    let ProtectedHeader::Initial(initial) = ProtectedHeader::decode(
+        &mut Cursor::new(datagram),
+        &FixedLengthConnectionIdParser::new(0),
+        &[1, QUIC_VERSION_2],
+        false,
+    )
+    .unwrap() else {
+        panic!("expected an Initial packet");
+    };
+    (initial.version, &datagram[initial.token_pos])
+}
+
+#[test]
+fn quic_versioned_token_parallel_connections() {
+    let _guard = subscribe();
+    let mut pair1 = versioned_token_pair();
+    let mut pair2 = versioned_token_pair();
+    let v1 = client_config();
+    let mut v2 = v1.clone();
+    v2.version(QUIC_VERSION_2);
+    assert_incoming_token_validation(&mut pair1, false);
+    assert_incoming_token_validation(&mut pair2, false);
+    connect_for_token(&mut pair1, v1.clone());
+    connect_for_token(&mut pair2, v2.clone());
+
+    assert_incoming_token_validation(&mut pair1, true);
+    assert_incoming_token_validation(&mut pair2, true);
+    let client2 = pair2.begin_connect(v2);
+    let client1 = pair1.begin_connect(v1);
+    pair1.drive_client();
+    pair2.drive_client();
+    pair1.drive();
+    pair2.drive();
+    let server1 = pair1.server.assert_accept();
+    let server2 = pair2.server.assert_accept();
+    pair1.finish_connect(client1, server1);
+    pair2.finish_connect(client2, server2);
+}
+
+fn versioned_token_pair() -> Pair {
+    let mut endpoint_config = EndpointConfig::default();
+    endpoint_config.supported_versions(vec![1, QUIC_VERSION_2]);
+    let mut server_config = server_config();
+    server_config.validation_token.sent(1);
+    Pair::new(Arc::new(endpoint_config), server_config)
+}
+
+fn connect_for_token(pair: &mut Pair, config: ClientConfig) {
+    let (client, _) = pair.connect_with(config);
+    close_after_token(pair, client);
+}
+
+fn close_after_token(pair: &mut Pair, client: ConnectionHandle) {
+    let now = pair.time;
+    pair.client_conn_mut(client)
+        .close(now, VarInt(0), Bytes::new());
+    pair.drive();
+    assert_eq!(pair.client.known_connections(), 0);
+    assert_eq!(pair.server.known_connections(), 0);
+}
+
+fn assert_incoming_token_validation(pair: &mut Pair, validated: bool) {
+    pair.server.handle_incoming = Box::new(move |incoming| {
+        assert_eq!(incoming.remote_address_validated(), validated);
+        assert!(incoming.may_retry());
+        IncomingConnectionBehavior::Accept
+    });
 }
 
 #[test]
