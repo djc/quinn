@@ -827,6 +827,148 @@ fn congestion() {
 }
 
 #[test]
+fn congestion_event_visible_to_end_acks() {
+    let _guard = subscribe();
+
+    /// Shared record of what the controller observed, in call order.
+    #[derive(Default)]
+    struct LossOrder {
+        /// Whether a loss had been reported since the previous `on_end_acks`
+        /// call, recorded once per `on_end_acks` call.
+        end_acks_saw_loss: Vec<bool>,
+        /// Number of loss congestion events reported so far.
+        losses: u64,
+        /// A loss has been reported and not yet observed by `on_end_acks`.
+        loss_pending: bool,
+    }
+
+    /// A controller that only records the relative order of loss reports and
+    /// `on_end_acks` calls, and otherwise stays out of the way.
+    #[derive(Clone)]
+    struct LossOrderController {
+        shared: Arc<Mutex<LossOrder>>,
+    }
+
+    impl congestion::Controller for LossOrderController {
+        fn on_congestion_event(
+            &mut self,
+            _now: Instant,
+            _sent: Instant,
+            _is_persistent_congestion: bool,
+            _is_ecn: bool,
+            lost_bytes: u64,
+        ) {
+            if lost_bytes > 0 {
+                let mut shared = self.shared.lock().unwrap();
+                shared.losses += 1;
+                shared.loss_pending = true;
+            }
+        }
+
+        fn on_end_acks(
+            &mut self,
+            _now: Instant,
+            _in_flight: u64,
+            _app_limited: bool,
+            _largest_packet_num_acked: Option<u64>,
+        ) {
+            let mut shared = self.shared.lock().unwrap();
+            let saw_loss = shared.loss_pending;
+            shared.end_acks_saw_loss.push(saw_loss);
+            shared.loss_pending = false;
+        }
+
+        fn on_mtu_update(&mut self, _new_mtu: u16) {}
+
+        fn window(&self) -> u64 {
+            1_000_000
+        }
+
+        fn clone_box(&self) -> Box<dyn congestion::Controller> {
+            Box::new(self.clone())
+        }
+
+        fn initial_window(&self) -> u64 {
+            1_000_000
+        }
+
+        fn into_any(self: Box<Self>) -> Box<dyn std::any::Any> {
+            self
+        }
+    }
+
+    struct LossOrderFactory {
+        shared: Arc<Mutex<LossOrder>>,
+    }
+
+    impl congestion::ControllerFactory for LossOrderFactory {
+        fn build(
+            self: Arc<Self>,
+            _now: Instant,
+            _current_mtu: u16,
+        ) -> Box<dyn congestion::Controller> {
+            Box::new(LossOrderController {
+                shared: self.shared.clone(),
+            })
+        }
+    }
+
+    let shared = Arc::new(Mutex::new(LossOrder::default()));
+    let mut transport = TransportConfig::default();
+    transport.congestion_controller_factory(Arc::new(LossOrderFactory {
+        shared: shared.clone(),
+    }));
+    let mut config = client_config();
+    config.transport_config(Arc::new(transport));
+
+    let mut pair = Pair::default();
+    let (client_ch, _) = pair.connect_with(config);
+    let baseline = shared.lock().unwrap().end_acks_saw_loss.len();
+
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    for _ in 0..8 {
+        assert_eq!(
+            pair.client_send(client_ch, s).write(&[42; 1024]).unwrap(),
+            1024
+        );
+    }
+    // Emit the packets without delivering them yet
+    pair.client.drive(pair.time, pair.server.addr);
+    assert!(
+        pair.client.outbound.len() >= 5,
+        "expected several packets in flight, got {}",
+        pair.client.outbound.len()
+    );
+    // Drop the first data packet, so the ACKs for the later ones declare it lost
+    pair.client.outbound.pop_front();
+    pair.drive_client();
+    pair.drive_server();
+
+    // Feed the server's ACKs to the client one datagram at a time, stopping as
+    // soon as the loss is reported, so no later ACK can mask the ordering.
+    loop {
+        assert!(
+            !pair.client.inbound.is_empty(),
+            "server must ACK the received data"
+        );
+        let ack = pair.client.inbound.pop_front().unwrap();
+        let rest: Vec<_> = pair.client.inbound.drain(..).collect();
+        pair.client.inbound.push_back(ack);
+        pair.drive_client();
+        pair.client.inbound.extend(rest);
+        if shared.lock().unwrap().losses > 0 {
+            break;
+        }
+    }
+
+    // The ACK that declared the loss must have shown it to `on_end_acks` in
+    // that same call; before the fix the loss only became visible on the
+    // next ACK.
+    let shared = shared.lock().unwrap();
+    assert_eq!(shared.end_acks_saw_loss[baseline..].last(), Some(&true));
+}
+
+#[test]
 fn full_initial_window() {
     let _guard = subscribe();
 
