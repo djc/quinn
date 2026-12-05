@@ -275,7 +275,7 @@ impl<'a> SendStream<'a> {
     ///
     /// [1]: Self::write_limit
     /// [2]: Self::mark_blocked
-    fn write_limit_or_mark_blocked(&mut self) -> Result<usize, WriteError> {
+    pub fn write_limit_or_mark_blocked(&mut self) -> Result<usize, WriteError> {
         let limit = self.write_limit()?;
         if limit == 0 {
             self.mark_blocked();
@@ -287,7 +287,7 @@ impl<'a> SendStream<'a> {
     /// Get how many bytes could be written immediately
     ///
     /// Always returns `Ok(0)` if blocked, never returns `WriteError::Blocked`.
-    fn write_limit(&self) -> Result<usize, WriteError> {
+    pub fn write_limit(&self) -> Result<usize, WriteError> {
         if self.conn_state.is_closed() {
             return Ok(0);
         }
@@ -304,11 +304,13 @@ impl<'a> SendStream<'a> {
     /// Ensure that a [`StreamEvent::Writable`] event is emitted once [`write_limit`][2]
     /// transitions from `Ok(0)` to a non-zero value
     ///
-    /// It is invalid to call this if `self.write_limit() != Ok(0)`.
+    /// # Panics
+    ///
+    /// Panics if `self.write_limit() != Ok(0)`.
     ///
     /// [2]: Self::write_limit
-    fn mark_blocked(&mut self) {
-        debug_assert_eq!(
+    pub fn mark_blocked(&mut self) {
+        assert_eq!(
             self.write_limit(),
             Ok(0),
             "Called mark_blocked when write_limit is not Ok(0)"
@@ -354,9 +356,11 @@ impl<'a> SendStream<'a> {
     /// Immediately write the entirety of `chunk` on the given stream, which must fit within
     /// `write_limit`
     ///
-    /// It is invalid to call this if `self.write_limit()` is `Err` or less than `chunk.len()`.
-    fn write_immediate(&mut self, chunk: Bytes) {
-        debug_assert!(
+    /// # Panics
+    ///
+    /// Panics if `self.write_limit()` is `Err` or less than `chunk.len()`.
+    pub fn write_immediate(&mut self, chunk: Bytes) {
+        assert!(
             self.write_limit()
                 .is_ok_and(|write_limit| write_limit >= chunk.len()),
             "Called write_immediate when write_limit is Err or less than chunk.len()"
@@ -371,9 +375,7 @@ impl<'a> SendStream<'a> {
             .state
             .send
             .get_mut(&self.id)
-            // Unwrap safety: write_limit() would have returned Err(ClosedStream), or would have
-            // short-circuited
-            .unwrap()
+            .unwrap() // Unwrap safety: would have already panicked or short-circuited
             .get_or_insert_with(|| Send::new(max_send_data));
 
         let was_pending = stream.is_pending();
