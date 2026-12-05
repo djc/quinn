@@ -118,7 +118,11 @@ impl EndpointConfig {
         self.max_udp_payload_size.into()
     }
 
-    /// Override supported QUIC versions
+    /// Override locally supported QUIC versions
+    ///
+    /// QUIC version 2 requires explicitly including [`QUIC_VERSION_2`](crate::QUIC_VERSION_2)
+    /// in this list. Include version 1 to continue accepting it and to allow clients to use
+    /// their default Initial version.
     pub fn supported_versions(&mut self, supported_versions: Vec<u32>) -> &mut Self {
         self.supported_versions = supported_versions;
         self
@@ -607,7 +611,9 @@ impl ClientConfig {
         self
     }
 
-    /// Set the QUIC version to use
+    /// Set the QUIC version for the first Initial packet, defaulting to version 1.
+    ///
+    /// The version must be allowed by the local endpoint's [`EndpointConfig::supported_versions`].
     pub fn version(&mut self, version: u32) -> &mut Self {
         self.version = version;
         self

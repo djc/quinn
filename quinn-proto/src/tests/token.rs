@@ -145,18 +145,61 @@ fn stateless_retry() {
 }
 
 #[test]
-fn quic_v2_handshake() {
+fn explicit_quic_v2_version_information() {
     let _guard = subscribe();
     for retry in [false, true] {
         let mut endpoint_config = EndpointConfig::default();
-        endpoint_config.supported_versions(vec![QUIC_VERSION_2]);
+        endpoint_config.supported_versions(vec![1, QUIC_VERSION_2]);
         let mut client_config = client_config();
         client_config.version(QUIC_VERSION_2);
         let mut pair = Pair::new(Arc::new(endpoint_config), server_config());
         if retry {
             pair.server.handle_incoming = Box::new(validate_incoming);
         }
-        pair.connect_with(client_config);
+        let (client, server) = pair.connect_with(client_config);
+        let client_info = pair
+            .server_conn_mut(server)
+            .crypto_session()
+            .transport_parameters()
+            .unwrap()
+            .unwrap()
+            .version_information
+            .unwrap();
+        let server_info = pair
+            .client_conn_mut(client)
+            .crypto_session()
+            .transport_parameters()
+            .unwrap()
+            .unwrap()
+            .version_information
+            .unwrap();
+        assert_eq!(client_info.chosen, QUIC_VERSION_2);
+        assert_eq!(client_info.available, [QUIC_VERSION_2]);
+        assert_eq!(server_info.chosen, QUIC_VERSION_2);
+        assert_eq!(server_info.available, [1, QUIC_VERSION_2]);
+
+        let stream = pair.client_streams(client).open(Dir::Bi).unwrap();
+        pair.client_send(client, stream).write(b"request").unwrap();
+        pair.client_send(client, stream).finish().unwrap();
+        pair.drive();
+        assert_eq!(pair.server_streams(server).accept(Dir::Bi), Some(stream));
+        {
+            let mut recv = pair.server_recv(server, stream);
+            let mut chunks = recv.read(true).unwrap();
+            assert_eq!(
+                chunks.next(usize::MAX).unwrap().unwrap().bytes,
+                b"request"[..]
+            );
+        }
+        pair.server_send(server, stream).write(b"response").unwrap();
+        pair.server_send(server, stream).finish().unwrap();
+        pair.drive();
+        let mut recv = pair.client_recv(client, stream);
+        let mut chunks = recv.read(true).unwrap();
+        assert_eq!(
+            chunks.next(usize::MAX).unwrap().unwrap().bytes,
+            b"response"[..]
+        );
     }
 }
 

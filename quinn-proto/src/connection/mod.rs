@@ -2167,6 +2167,7 @@ impl Connection {
                         retry_src_cid: None,
                         stateless_reset_token: None,
                         min_ack_delay: None,
+                        version_information: None,
                         ack_delay_exponent: TransportParameters::default().ack_delay_exponent,
                         max_ack_delay: TransportParameters::default().max_ack_delay,
                         ..params
@@ -3667,6 +3668,7 @@ impl Connection {
 
     /// Handle transport parameters received from the peer
     fn handle_peer_params(&mut self, params: TransportParameters) -> Result<(), TransportError> {
+        params.validate_version_information(self.version)?;
         if Some(self.orig_rem_cid) != params.initial_src_cid
             || (self.side.is_client()
                 && (Some(self.initial_dst_cid) != params.original_dst_cid
