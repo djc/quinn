@@ -157,7 +157,10 @@ pub mod fuzzing {
     }
 }
 
-/// The QUIC protocol version implemented.
+/// QUIC version 2 as assigned by RFC 9369 section 3.1.
+pub const QUIC_VERSION_2: u32 = 0x6b33_43cf;
+
+/// The QUIC protocol versions enabled by default.
 pub const DEFAULT_SUPPORTED_VERSIONS: &[u32] = &[
     0x00000001,
     0xff00_001d,

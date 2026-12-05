@@ -145,6 +145,22 @@ fn stateless_retry() {
 }
 
 #[test]
+fn quic_v2_handshake() {
+    let _guard = subscribe();
+    for retry in [false, true] {
+        let mut endpoint_config = EndpointConfig::default();
+        endpoint_config.supported_versions(vec![QUIC_VERSION_2]);
+        let mut client_config = client_config();
+        client_config.version(QUIC_VERSION_2);
+        let mut pair = Pair::new(Arc::new(endpoint_config), server_config());
+        if retry {
+            pair.server.handle_incoming = Box::new(validate_incoming);
+        }
+        pair.connect_with(client_config);
+    }
+}
+
+#[test]
 fn retry_token_expired() {
     let _guard = subscribe();
 

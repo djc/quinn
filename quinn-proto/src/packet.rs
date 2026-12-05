@@ -292,7 +292,7 @@ impl Header {
                 number,
                 version,
             }) => {
-                w.write(u8::from(LongHeaderType::Initial) | number.tag());
+                w.write(LongHeaderType::Initial.first_byte(*version) | number.tag());
                 w.write(*version);
                 dst_cid.encode_long(w);
                 src_cid.encode_long(w);
@@ -313,7 +313,7 @@ impl Header {
                 number,
                 version,
             } => {
-                w.write(u8::from(LongHeaderType::Standard(*ty)) | number.tag());
+                w.write(LongHeaderType::Standard(*ty).first_byte(*version) | number.tag());
                 w.write(*version);
                 dst_cid.encode_long(w);
                 src_cid.encode_long(w);
@@ -330,7 +330,7 @@ impl Header {
                 src_cid,
                 version,
             } => {
-                w.write(u8::from(LongHeaderType::Retry));
+                w.write(LongHeaderType::Retry.first_byte(*version));
                 w.write(*version);
                 dst_cid.encode_long(w);
                 src_cid.encode_long(w);
@@ -617,7 +617,7 @@ impl ProtectedHeader {
                 });
             }
 
-            match LongHeaderType::from_byte(first)? {
+            match LongHeaderType::from_byte(first, version) {
                 LongHeaderType::Initial => {
                     let token_len = buf.get_var()? as usize;
                     let token_start = buf.position() as usize;
@@ -814,28 +814,27 @@ pub(crate) enum LongHeaderType {
 }
 
 impl LongHeaderType {
-    fn from_byte(b: u8) -> Result<Self, PacketDecodeError> {
+    /// Long header types in wire order (RFC 9000 section 17.2, RFC 9369 section 3.2).
+    fn wire_order(version: u32) -> &'static [Self; 4] {
         use {LongHeaderType::*, LongType::*};
-        debug_assert!(b & LONG_HEADER_FORM != 0, "not a long packet");
-        Ok(match (b & 0x30) >> 4 {
-            0x0 => Initial,
-            0x1 => Standard(ZeroRtt),
-            0x2 => Standard(Handshake),
-            0x3 => Retry,
-            _ => unreachable!(),
-        })
-    }
-}
-
-impl From<LongHeaderType> for u8 {
-    fn from(ty: LongHeaderType) -> Self {
-        use {LongHeaderType::*, LongType::*};
-        match ty {
-            Initial => LONG_HEADER_FORM | FIXED_BIT,
-            Standard(ZeroRtt) => LONG_HEADER_FORM | FIXED_BIT | (0x1 << 4),
-            Standard(Handshake) => LONG_HEADER_FORM | FIXED_BIT | (0x2 << 4),
-            Retry => LONG_HEADER_FORM | FIXED_BIT | (0x3 << 4),
+        if version == crate::QUIC_VERSION_2 {
+            &[Retry, Initial, Standard(ZeroRtt), Standard(Handshake)]
+        } else {
+            &[Initial, Standard(ZeroRtt), Standard(Handshake), Retry]
         }
+    }
+
+    fn from_byte(byte: u8, version: u32) -> Self {
+        debug_assert_ne!(byte & LONG_HEADER_FORM, 0);
+        Self::wire_order(version)[usize::from((byte >> 4) & 3)]
+    }
+
+    fn first_byte(self, version: u32) -> u8 {
+        let bits = Self::wire_order(version)
+            .iter()
+            .position(|ty| *ty == self)
+            .expect("all four long header types are represented") as u8;
+        LONG_HEADER_FORM | FIXED_BIT | (bits << 4)
     }
 }
 
@@ -900,6 +899,30 @@ mod tests {
     use super::*;
     use hex_literal::hex;
     use std::io;
+
+    #[test]
+    fn quic_v2_long_header_type_mapping() {
+        use LongHeaderType::*;
+        use LongType::*;
+        for (version, order) in [
+            (1, [Initial, Standard(ZeroRtt), Standard(Handshake), Retry]),
+            (
+                crate::QUIC_VERSION_2,
+                [Retry, Initial, Standard(ZeroRtt), Standard(Handshake)],
+            ),
+        ] {
+            for (index, kind) in order.into_iter().enumerate() {
+                let first = 0xc0 | ((index as u8) << 4);
+                assert_eq!(kind.first_byte(version), first);
+                for packet_number_bits in 0..4 {
+                    assert_eq!(
+                        LongHeaderType::from_byte(first | packet_number_bits, version),
+                        kind
+                    );
+                }
+            }
+        }
+    }
 
     fn check_pn(typed: PacketNumber, encoded: &[u8]) {
         let mut buf = Vec::new();
