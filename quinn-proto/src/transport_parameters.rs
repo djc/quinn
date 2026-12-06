@@ -267,10 +267,7 @@ impl VersionInformation {
         }
 
         let chosen = r.get_u32();
-        let mut available = Vec::with_capacity(r.remaining() / 4);
-        while r.has_remaining() {
-            available.push(r.get_u32());
-        }
+        let available: Vec<_> = (0..r.remaining() / 4).map(|_| r.get_u32()).collect();
 
         // `side` is the receiver, so a server is reading the client's preferences.
         if chosen == 0

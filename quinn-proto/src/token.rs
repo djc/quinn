@@ -484,14 +484,14 @@ mod test {
 
     #[test]
     fn validation_token_sanity() {
-        use crate::{Duration, UNIX_EPOCH};
-
         use std::net::Ipv6Addr;
+
+        use crate::{Duration, QUIC_VERSION_2, UNIX_EPOCH};
 
         let ip_1 = Ipv6Addr::LOCALHOST.into();
         let issued_1 = UNIX_EPOCH + Duration::from_secs(42); // Fractional seconds would be lost
 
-        for version in [1, crate::QUIC_VERSION_2] {
+        for version in [1, QUIC_VERSION_2] {
             let payload_1 = TokenPayload::Validation {
                 ip: ip_1,
                 issued: issued_1,

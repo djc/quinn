@@ -109,20 +109,20 @@ impl State {
     }
 
     fn take(&mut self, server_name: &str, version: u32) -> Option<Bytes> {
-        let slab_key = *self.lookup.get(server_name)?;
+        let slot = *self.lookup.get(server_name)?;
         let position = self
             .lru
-            .peek(slab_key)
+            .peek(slot)
             .tokens
             .iter()
             .position(|(stored_version, _)| *stored_version == version)?;
 
         // Update recency only for a hit. The position came from the same queue above.
-        let entry = self.lru.get_mut(slab_key);
+        let entry = self.lru.get_mut(slot);
         let (_, token) = entry.tokens.remove(position).unwrap();
 
         if entry.tokens.is_empty() {
-            self.lru.remove(slab_key);
+            self.lru.remove(slot);
             self.lookup.remove(server_name);
         }
 
@@ -142,9 +142,11 @@ struct CacheEntry {
 mod tests {
     use std::collections::VecDeque;
 
-    use super::*;
     use rand::prelude::*;
     use rand_pcg::Pcg32;
+
+    use super::*;
+    use crate::QUIC_VERSION_2;
 
     #[test]
     fn cache_eviction_after_versioned_lookup() {
@@ -152,20 +154,16 @@ mod tests {
         let v1_token = Bytes::from_static(b"v1");
         let v2_token = Bytes::from_static(b"v2");
         cache.insert("older", v1_token.clone());
-        cache.insert_for_version("older", crate::QUIC_VERSION_2, v2_token.clone());
+        cache.insert_for_version("older", QUIC_VERSION_2, v2_token.clone());
         cache.insert("newer", Bytes::from_static(b"other server"));
 
         assert_eq!(cache.take("older"), Some(v1_token));
-        assert!(
-            cache
-                .take_for_version("newer", crate::QUIC_VERSION_2)
-                .is_none()
-        );
+        assert!(cache.take_for_version("newer", QUIC_VERSION_2).is_none());
         cache.insert("replacement", Bytes::from_static(b"new server"));
 
         assert!(cache.take("newer").is_none());
         assert_eq!(
-            cache.take_for_version("older", crate::QUIC_VERSION_2),
+            cache.take_for_version("older", QUIC_VERSION_2),
             Some(v2_token)
         );
     }

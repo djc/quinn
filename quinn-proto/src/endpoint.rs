@@ -356,17 +356,16 @@ impl Endpoint {
         }
 
         let ch = ConnectionHandle(self.connections.vacant_key());
-        let addresses = FourTuple {
-            remote,
-            local_ip: None,
-        };
         let attempt = self.start_client_attempt(now, ch, &config, remote, server_name, None)?;
         self.register_connection(
             ch,
             attempt.initial_dst_cid,
             attempt.local_cid,
             None,
-            addresses,
+            FourTuple {
+                remote,
+                local_ip: None,
+            },
             Side::Client,
         );
         if matches!(config.version, 1 | QUIC_VERSION_2)

@@ -44,7 +44,10 @@ use tracing::{error_span, info};
 use tracing_subscriber::EnvFilter;
 use udp::RecvMeta;
 
-use super::{ClientConfig, Endpoint, EndpointConfig, RecvStream, SendStream, TransportConfig};
+use super::{
+    ClientConfig, Endpoint, EndpointConfig, QUIC_VERSION_2, RecvStream, SendStream, StoppedError,
+    TransportConfig,
+};
 
 #[test]
 fn handshake_timeout() {
@@ -815,11 +818,11 @@ async fn quic_incompatible_vn_rejects_original_early_data() {
         let original_server = factory.endpoint();
         factory
             .endpoint_config
-            .supported_versions(vec![1, crate::QUIC_VERSION_2]);
+            .supported_versions(vec![1, QUIC_VERSION_2]);
         let client = factory.endpoint();
         factory
             .endpoint_config
-            .supported_versions(vec![crate::QUIC_VERSION_2]);
+            .supported_versions(vec![QUIC_VERSION_2]);
         // A smaller window forces the new attempt to use the replacement server's flow limits.
         let mut transport = TransportConfig::default();
         transport.receive_window(8u32.into());
@@ -859,7 +862,7 @@ async fn quic_incompatible_vn_rejects_original_early_data() {
         authenticated.unwrap();
         assert!(matches!(
             early.stopped().await,
-            Err(crate::StoppedError::ZeroRttRejected)
+            Err(StoppedError::ZeroRttRejected)
         ));
 
         let ((), received) = join!(

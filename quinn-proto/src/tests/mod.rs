@@ -147,8 +147,8 @@ fn version_negotiate_server() {
 fn version_negotiate_client() {
     let _guard = subscribe();
     let server_addr = "[::2]:7890".parse().unwrap();
-    // Configure client to use empty CIDs so we can easily hardcode a server version negotiation
-    // packet
+    // Use an empty client source CID and a fixed Initial destination CID so the server's Version
+    // Negotiation response can be hardcoded.
     let cid_generator_factory: fn() -> Box<dyn ConnectionIdGenerator> =
         || Box::new(RandomConnectionIdGenerator::new(0));
     let mut client = Endpoint::new(
