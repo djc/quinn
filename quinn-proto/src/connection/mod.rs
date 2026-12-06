@@ -16,8 +16,8 @@ use tracing::{debug, error, trace, trace_span, warn};
 
 use crate::{
     Dir, Duration, EndpointConfig, Frame, Instant, MAX_CID_SIZE, MAX_STREAM_COUNT,
-    MIN_INITIAL_SIZE, Side, StreamId, TIMER_GRANULARITY, TokenStore, Transmit, TransportError,
-    TransportErrorCode, VarInt,
+    MIN_INITIAL_SIZE, QUIC_VERSION_2, Side, StreamId, TIMER_GRANULARITY, TokenStore, Transmit,
+    TransportError, TransportErrorCode, VarInt,
     cid_queue::CidQueue,
     coding::BufMutExt,
     config::{ServerConfig, TransportConfig},
@@ -166,6 +166,10 @@ pub struct Connection {
     orig_rem_cid: ConnectionId,
     /// Destination ConnectionId sent by the client on the first Initial
     initial_dst_cid: ConnectionId,
+    /// Original version if this is the fresh attempt after incompatible Version Negotiation
+    version_retry_from: Option<u32>,
+    /// The original handshake is frozen until the endpoint builds a fresh attempt.
+    version_retry_pending: bool,
     /// The value that the server included in the Source Connection ID field of a Retry packet, if
     /// one was received
     retry_src_cid: Option<ConnectionId>,
@@ -271,6 +275,12 @@ impl Connection {
         } = args;
         let pref_addr_cid = side_args.pref_addr_cid();
         let path_validated = side_args.path_validated();
+        let version_retry_from = match &side_args {
+            SideArgs::Client {
+                version_retry_from, ..
+            } => *version_retry_from,
+            SideArgs::Server { .. } => None,
+        };
         let connection_side = ConnectionSide::from(side_args);
         let side = connection_side.side();
         let initial_space = PacketSpace {
@@ -314,6 +324,8 @@ impl Connection {
             peer_params: TransportParameters::default(),
             orig_rem_cid: rem_cid,
             initial_dst_cid: init_cid,
+            version_retry_from,
+            version_retry_pending: false,
             retry_src_cid: None,
             events: VecDeque::new(),
             endpoint_events: VecDeque::new(),
@@ -376,7 +388,9 @@ impl Connection {
         if side.is_client() {
             // Kick off the connection
             this.write_crypto();
-            this.init_0rtt();
+            if version_retry_from.is_none() {
+                this.init_0rtt();
+            }
         }
         this
     }
@@ -470,6 +484,9 @@ impl Connection {
         buf: &mut Vec<u8>,
     ) -> Option<Transmit> {
         assert!(max_datagrams != 0);
+        if self.version_retry_pending {
+            return None;
+        }
         let max_datagrams = match self.config.enable_segmentation_offload {
             false => 1,
             true => max_datagrams,
@@ -1161,6 +1178,9 @@ impl Connection {
                 first_decode,
                 remaining,
             }) => {
+                if self.version_retry_pending {
+                    return;
+                }
                 // If this packet could initiate a migration and we're a client or a server that
                 // forbids migration, drop the datagram. This could be relaxed to heuristically
                 // permit NAT-rebinding-like migration.
@@ -1209,6 +1229,33 @@ impl Connection {
                 // Update Timer::PushNewCid
                 if self.timers.get(Timer::PushNewCid).is_none_or(|x| x <= now) {
                     self.reset_cid_retirement();
+                }
+            }
+            VersionNegotiated(now, result) => {
+                self.version_retry_pending = false;
+                if !self.state.is_handshake() {
+                    return;
+                }
+                match result {
+                    Ok(mut retry) => {
+                        // Keep application stream handles and flow-control settings. There are no
+                        // 0-RTT packet keys on the new attempt, and old streams are rejected before
+                        // any stream data can be sent with the new 1-RTT keys.
+                        mem::swap(&mut self.streams, &mut retry.streams);
+                        retry.datagrams.send_blocked = self.datagrams.send_blocked;
+                        retry.stats = self.stats;
+                        *self = *retry;
+                    }
+                    Err(error) => {
+                        debug!(%error, "could not retry with the negotiated QUIC version");
+                        self.finish_packet(
+                            now,
+                            self.path.remote,
+                            Err(ConnectionError::VersionMismatch),
+                            false,
+                            false,
+                        );
+                    }
                 }
             }
         }
@@ -1406,6 +1453,12 @@ impl Connection {
     /// Whether 0-RTT is/was possible during the handshake
     pub fn has_0rtt(&self) -> bool {
         self.zero_rtt_enabled
+    }
+
+    /// Whether a version restart has invalidated pending transmits.
+    #[doc(hidden)]
+    pub fn version_retry_pending(&self) -> bool {
+        self.version_retry_pending
     }
 
     /// Whether there are any pending retransmits
@@ -2358,6 +2411,18 @@ impl Connection {
         ecn: Option<EcnCodepoint>,
         partial_decode: PartialDecode,
     ) {
+        if let Some((src_cid, dst_cid, versions)) = partial_decode.version_negotiation() {
+            if let Err(error) = self.handle_version_negotiation(now, src_cid, dst_cid, versions) {
+                self.finish_packet(now, remote, Err(error), false, false);
+            }
+            return;
+        }
+        if partial_decode
+            .version()
+            .is_some_and(|version| version != self.version)
+        {
+            return;
+        }
         if let Some(decoded) = packet_crypto::unprotect_header(
             partial_decode,
             &self.spaces,
@@ -2367,6 +2432,57 @@ impl Connection {
         ) {
             self.handle_packet(now, remote, ecn, decoded.packet, decoded.stateless_reset);
         }
+    }
+
+    fn handle_version_negotiation(
+        &mut self,
+        now: Instant,
+        src_cid: ConnectionId,
+        dst_cid: ConnectionId,
+        versions: &[u8],
+    ) -> Result<(), ConnectionError> {
+        if !self.side.is_client()
+            || !matches!(&self.state, State::Handshake(state) if !state.rem_cid_set)
+            || self.retry_src_cid.is_some()
+            || self.version_retry_from.is_some()
+            || self.spaces[SpaceId::Initial].next_packet_number == 0
+            || dst_cid != self.handshake_cid
+            || src_cid != self.initial_dst_cid
+            || versions.is_empty()
+            || !versions.len().is_multiple_of(4)
+        {
+            return Ok(());
+        }
+
+        let offered = |version: u32| {
+            let version = version.to_be_bytes();
+            versions.chunks_exact(4).any(|bytes| bytes == version)
+        };
+        if offered(self.version) {
+            return Ok(());
+        }
+
+        let Some(version) = self
+            .preferred_version(offered)
+            .filter(|_| matches!(self.version, 1 | QUIC_VERSION_2))
+        else {
+            return Err(ConnectionError::VersionMismatch);
+        };
+        self.version_retry_pending = true;
+        for &timer in &Timer::VALUES {
+            self.timers.stop(timer);
+        }
+        self.endpoint_events
+            .push_back(EndpointEventInner::RetryVersion(now, version));
+        Ok(())
+    }
+
+    fn preferred_version(&self, mut offered: impl FnMut(u32) -> bool) -> Option<u32> {
+        self.endpoint_config
+            .supported_versions
+            .iter()
+            .copied()
+            .find(|&version| matches!(version, 1 | QUIC_VERSION_2) && offered(version))
     }
 
     fn handle_packet(
@@ -2741,7 +2857,12 @@ impl Connection {
                         )
                     })?;
 
-                    if self.has_0rtt() {
+                    if self.version_retry_from.is_some() {
+                        self.streams.reset_for_version_retry(
+                            &self.config,
+                            &mut self.spaces[SpaceId::Data].pending,
+                        );
+                    } else if self.has_0rtt() {
                         if !self.crypto.early_data_accepted().unwrap() {
                             debug_assert!(self.side.is_client());
                             debug!("0-RTT rejected");
@@ -2762,11 +2883,12 @@ impl Connection {
                             params.validate_resumption_from(&self.peer_params)?;
                         }
                     }
-                    if let Some(token) = params.stateless_reset_token {
+                    let reset_token = params.stateless_reset_token;
+                    self.handle_peer_params(params)?;
+                    if let Some(token) = reset_token {
                         self.endpoint_events
                             .push_back(EndpointEventInner::ResetToken(self.path.remote, token));
                     }
-                    self.handle_peer_params(params)?;
                     self.issue_first_cids(now);
                 } else {
                     // Server-only
@@ -2777,6 +2899,10 @@ impl Connection {
                 }
 
                 self.events.push_back(Event::Connected);
+                if self.version_retry_from.is_some() && self.datagrams.send_blocked {
+                    self.datagrams.send_blocked = false;
+                    self.events.push_back(Event::DatagramsUnblocked);
+                }
                 self.state = State::Established;
                 trace!("established");
                 Ok(())
@@ -2827,21 +2953,7 @@ impl Connection {
                 Ok(())
             }
             Header::VersionNegotiate { .. } => {
-                if self.total_authed_packets > 1 {
-                    return Ok(());
-                }
-                let supported = packet
-                    .payload
-                    .chunks(4)
-                    .any(|x| match <[u8; 4]>::try_from(x) {
-                        Ok(version) => self.version == u32::from_be_bytes(version),
-                        Err(_) => false,
-                    });
-                if supported {
-                    return Ok(());
-                }
-                debug!("remote doesn't support our version");
-                Err(ConnectionError::VersionMismatch)
+                unreachable!("VN packets are handled before authentication")
             }
             Header::Short { .. } => unreachable!(
                 "short packets received during handshake are discarded in handle_packet"
@@ -3668,7 +3780,31 @@ impl Connection {
 
     /// Handle transport parameters received from the peer
     fn handle_peer_params(&mut self, params: TransportParameters) -> Result<(), TransportError> {
-        params.validate_version_information(self.version)?;
+        if let Some(original) = self.version_retry_from {
+            let (chosen, available) = match &params.version_information {
+                Some(info) => (info.chosen, info.available.as_slice()),
+                // RFC 9368 §8: assume a legacy server supports only QUICv1.
+                None if self.version == 1 => (1, &[1][..]),
+                None => {
+                    return Err(TransportError::VERSION_NEGOTIATION_ERROR(
+                        "version information missing after Version Negotiation",
+                    ));
+                }
+            };
+            if chosen != self.version
+                || available.is_empty()
+                || available.contains(&original)
+                || self.preferred_version(|version| {
+                    version == self.version || available.contains(&version)
+                }) != Some(self.version)
+            {
+                return Err(TransportError::VERSION_NEGOTIATION_ERROR(
+                    "server version information contradicts Version Negotiation",
+                ));
+            }
+        } else {
+            params.validate_version_information(self.version)?;
+        }
         if Some(self.orig_rem_cid) != params.initial_src_cid
             || (self.side.is_client()
                 && (Some(self.initial_dst_cid) != params.original_dst_cid
@@ -4027,8 +4163,13 @@ impl From<SideArgs> for ConnectionSide {
             SideArgs::Client {
                 token_store,
                 server_name,
+                version_retry_from,
             } => Self::Client {
-                token: token_store.take(&server_name).unwrap_or_default(),
+                token: if version_retry_from.is_none() {
+                    token_store.take(&server_name).unwrap_or_default()
+                } else {
+                    Bytes::new()
+                },
                 token_store,
                 server_name,
             },
@@ -4067,6 +4208,7 @@ pub(crate) enum SideArgs {
     Client {
         token_store: Arc<dyn TokenStore>,
         server_name: String,
+        version_retry_from: Option<u32>,
     },
     Server {
         server_config: Arc<ServerConfig>,
@@ -4087,13 +4229,6 @@ impl SideArgs {
         match *self {
             Self::Client { .. } => true,
             Self::Server { path_validated, .. } => path_validated,
-        }
-    }
-
-    pub(crate) fn side(&self) -> Side {
-        match *self {
-            Self::Client { .. } => Side::Client,
-            Self::Server { .. } => Side::Server,
         }
     }
 }

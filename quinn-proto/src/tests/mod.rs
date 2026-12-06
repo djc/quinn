@@ -157,11 +157,15 @@ fn version_negotiate_client() {
         None,
         true,
     );
+    let mut config = client_config();
+    config.initial_dst_cid_provider(Arc::new(|| ConnectionId::new(&[0; 8])));
     let (_, mut client_ch) = client
-        .connect(Instant::now(), client_config(), server_addr, "localhost")
+        .connect(Instant::now(), config, server_addr, "localhost")
         .unwrap();
     let now = Instant::now();
     let mut buf = Vec::with_capacity(client.config().get_max_udp_payload_size() as usize);
+    assert!(client_ch.poll_transmit(now, 1, &mut buf).is_some());
+    buf.clear();
     let opt_event = client.handle(
         now,
         server_addr,
@@ -169,7 +173,7 @@ fn version_negotiate_client() {
         None,
         // Version negotiation packet for reserved version, with empty DCID
         hex!(
-            "80 00000000 00 04 00000000
+            "80 00000000 00 08 0000000000000000
              0a1a2a3a"
         )[..]
             .into(),
@@ -184,6 +188,354 @@ fn version_negotiate_client() {
             reason: ConnectionError::VersionMismatch,
         })
     );
+}
+
+#[test]
+fn quic_incompatible_vn_valid() {
+    let _guard = subscribe();
+
+    for (original, negotiated) in [(1, QUIC_VERSION_2), (QUIC_VERSION_2, 1)] {
+        let mut client_endpoint = EndpointConfig::default();
+        client_endpoint.supported_versions(vec![original, negotiated]);
+        let mut server_endpoint = EndpointConfig::default();
+        server_endpoint.supported_versions(vec![negotiated]);
+        let mut pair = Pair::new_from_endpoint(
+            Endpoint::new(Arc::new(client_endpoint), None, true),
+            Endpoint::new(
+                Arc::new(server_endpoint),
+                Some(Arc::new(server_config())),
+                true,
+            ),
+        );
+        let mut config = client_config();
+        config.version(original);
+        let client = pair.begin_connect(config);
+        pair.drive_client();
+        assert_eq!(pair.server.inbound.len(), 1);
+        let first = VersionNegotiationTestInitial::parse(&pair.server.inbound[0].2);
+        assert_eq!(first.version, original);
+
+        pair.drive_server();
+        pair.server.assert_no_accept();
+        assert_eq!(pair.client.inbound.len(), 1);
+        assert_eq!(&pair.client.inbound[0].2[1..5], &[0; 4]);
+        pair.drive_client();
+        assert_eq!(pair.server.inbound.len(), 1);
+        let second = VersionNegotiationTestInitial::parse(&pair.server.inbound[0].2);
+        assert_eq!(second.version, negotiated);
+        assert_ne!(first.src_cid, second.src_cid);
+        assert_ne!(first.dst_cid, second.dst_cid);
+
+        pair.drive();
+        let server = pair.server.assert_accept();
+        pair.finish_connect(client, server);
+    }
+}
+
+#[test]
+fn quic_incompatible_vn_ignores_invalid_and_duplicate_packets() {
+    let _guard = subscribe();
+    let mut pair = version_negotiation_pair(&[QUIC_VERSION_2], server_config());
+    let client = pair.begin_connect(client_config());
+    pair.drive_client();
+    let first = VersionNegotiationTestInitial::parse(&pair.server.inbound[0].2);
+
+    let wrong = ConnectionId::new(&[0xAA; 3]);
+    for (src_cid, dst_cid, versions) in [
+        (first.dst_cid, first.src_cid, vec![1, QUIC_VERSION_2]),
+        (wrong, first.src_cid, vec![QUIC_VERSION_2]),
+        (first.dst_cid, wrong, vec![QUIC_VERSION_2]),
+        (first.dst_cid, first.src_cid, vec![]),
+    ] {
+        inject_version_negotiation(&mut pair, src_cid, dst_cid, &versions, &[]);
+    }
+    inject_version_negotiation(
+        &mut pair,
+        first.dst_cid,
+        first.src_cid,
+        &[QUIC_VERSION_2],
+        &[0],
+    );
+    pair.drive_client();
+    assert_eq!(pair.server.inbound.len(), 1);
+    assert!(pair.client_conn_mut(client).poll().is_none());
+
+    // Duplicated responses queued against the old CID, then a forged VN that matches the
+    // replacement attempt's CIDs. Neither is allowed to abort or start another attempt.
+    pair.drive_server();
+    pair.client
+        .inbound
+        .push_back(pair.client.inbound[0].clone());
+    pair.drive_client();
+    assert_eq!(pair.server.inbound.len(), 1);
+    let second = VersionNegotiationTestInitial::parse(&pair.server.inbound[0].2);
+    inject_version_negotiation(&mut pair, second.dst_cid, second.src_cid, &[1], &[]);
+    pair.drive_client();
+    assert_eq!(pair.server.inbound.len(), 1);
+
+    pair.drive();
+    let server = pair.server.assert_accept();
+    pair.finish_connect(client, server);
+}
+
+#[test]
+fn quic_incompatible_vn_ignores_packets_after_retry_or_initial() {
+    let _guard = subscribe();
+    for retry in [false, true] {
+        let mut pair = version_negotiation_pair(&[1, QUIC_VERSION_2], server_config());
+        if retry {
+            pair.server.handle_incoming = Box::new(|incoming| {
+                if incoming.remote_address_validated() {
+                    IncomingConnectionBehavior::Accept
+                } else {
+                    IncomingConnectionBehavior::Retry
+                }
+            });
+        }
+        let client = pair.begin_connect(client_config());
+        pair.drive_client();
+        let first = VersionNegotiationTestInitial::parse(&pair.server.inbound[0].2);
+        pair.drive_server();
+        if !retry {
+            // Deliver the server's authenticated Initial alone, then deliver VN while the
+            // client is still handshaking, ahead of the Handshake packet.
+            let (time, ecn, flight) = pair.client.inbound.pop_front().unwrap();
+            let (initial, remaining) = PartialDecode::new(
+                flight,
+                &FixedLengthConnectionIdParser::new(first.src_cid.len()),
+                &[1],
+                true,
+            )
+            .unwrap();
+            let mut later = mem::take(&mut pair.client.inbound);
+            if let Some(remaining) = remaining {
+                later.push_front((time, ecn, remaining));
+            }
+            pair.client
+                .inbound
+                .push_back((time, ecn, initial.data().into()));
+            pair.drive_client();
+            assert!(pair.client_conn_mut(client).is_handshaking());
+            inject_version_negotiation(
+                &mut pair,
+                first.dst_cid,
+                first.src_cid,
+                &[QUIC_VERSION_2],
+                &[],
+            );
+            pair.client.inbound.extend(later);
+        } else {
+            inject_version_negotiation(
+                &mut pair,
+                first.dst_cid,
+                first.src_cid,
+                &[QUIC_VERSION_2],
+                &[],
+            );
+        }
+
+        pair.drive();
+        let server = pair.server.assert_accept();
+        pair.finish_connect(client, server);
+        assert_eq!(
+            pair.client_conn_mut(client)
+                .crypto_session()
+                .transport_parameters()
+                .unwrap()
+                .unwrap()
+                .version_information
+                .unwrap()
+                .chosen,
+            1
+        );
+    }
+}
+
+#[test]
+fn quic_incompatible_vn_fails_without_common_version() {
+    let _guard = subscribe();
+    let mut pair = version_negotiation_pair(&[QUIC_VERSION_2], server_config());
+    let client = pair.begin_connect(client_config());
+    pair.drive_client();
+    let (_, _, first) = pair.server.inbound.pop_front().unwrap();
+    let first = VersionNegotiationTestInitial::parse(&first);
+    inject_version_negotiation(
+        &mut pair,
+        first.dst_cid,
+        first.src_cid,
+        &[0xFF00_001D, 0x0A1A_2A3A],
+        &[],
+    );
+    pair.drive();
+    pair.server.assert_no_accept();
+    assert_matches!(
+        pair.client_conn_mut(client).poll(),
+        Some(Event::ConnectionLost {
+            reason: ConnectionError::VersionMismatch,
+        })
+    );
+}
+
+#[test]
+fn quic_incompatible_vn_rejects_contradictory_authenticated_version() {
+    let _guard = subscribe();
+    // Even when the client's preference order puts v2 first, a VN would have been ignored if it
+    // had disclosed that the server supports the original v1.
+    let mut pair = version_negotiation_pair(&[1, QUIC_VERSION_2], server_config());
+    let client = pair.begin_connect(client_config());
+    pair.drive_client();
+    let (_, _, first) = pair.server.inbound.pop_front().unwrap();
+    let first = VersionNegotiationTestInitial::parse(&first);
+    inject_version_negotiation(
+        &mut pair,
+        first.dst_cid,
+        first.src_cid,
+        &[QUIC_VERSION_2],
+        &[],
+    );
+    pair.drive();
+    assert_version_negotiation_failed(&mut pair, client);
+}
+
+#[test]
+fn quic_incompatible_vn_rejects_missing_empty_or_wrong_authenticated_v2() {
+    struct ServerWithVersionInformation {
+        inner: Arc<dyn crypto::ServerConfig>,
+        version_information: Option<VersionInformation>,
+    }
+
+    impl crypto::ServerConfig for ServerWithVersionInformation {
+        fn initial_keys(
+            &self,
+            version: u32,
+            dst_cid: ConnectionId,
+        ) -> Result<crypto::Keys, crypto::UnsupportedVersion> {
+            self.inner.initial_keys(version, dst_cid)
+        }
+
+        fn retry_tag(&self, version: u32, dst_cid: ConnectionId, packet: &[u8]) -> [u8; 16] {
+            self.inner.retry_tag(version, dst_cid, packet)
+        }
+
+        fn start_session(
+            self: Arc<Self>,
+            version: u32,
+            params: &TransportParameters,
+        ) -> Box<dyn crypto::Session> {
+            let mut params = params.clone();
+            params.version_information = self.version_information.clone();
+            self.inner.clone().start_session(version, &params)
+        }
+    }
+
+    let _guard = subscribe();
+    for version_information in [
+        None,
+        Some(VersionInformation {
+            chosen: QUIC_VERSION_2,
+            available: vec![],
+        }),
+        Some(VersionInformation {
+            chosen: 1,
+            available: vec![QUIC_VERSION_2],
+        }),
+    ] {
+        let mut server = server_config();
+        server.crypto = Arc::new(ServerWithVersionInformation {
+            inner: server.crypto,
+            version_information,
+        });
+        let mut pair = version_negotiation_pair(&[QUIC_VERSION_2], server);
+        let client = pair.begin_connect(client_config());
+        pair.drive();
+        assert_version_negotiation_failed(&mut pair, client);
+    }
+}
+
+#[test]
+fn quic_incompatible_vn_accepts_legacy_v1_without_version_information() {
+    let _guard = subscribe();
+    let mut pair = version_negotiation_pair(&[1], server_config());
+    let mut config = client_config();
+    config.version(QUIC_VERSION_2);
+    let (client, _) = pair.connect_with(config);
+    let params = pair
+        .client_conn_mut(client)
+        .crypto_session()
+        .transport_parameters()
+        .unwrap()
+        .unwrap();
+    assert!(params.version_information.is_none());
+}
+
+fn version_negotiation_pair(versions: &[u32], server_config: ServerConfig) -> Pair {
+    let mut client = EndpointConfig::default();
+    client.supported_versions(vec![QUIC_VERSION_2, 1]);
+    let mut server = EndpointConfig::default();
+    server.supported_versions(versions.to_vec());
+    Pair::new_from_endpoint(
+        Endpoint::new(Arc::new(client), None, true),
+        Endpoint::new(Arc::new(server), Some(Arc::new(server_config)), true),
+    )
+}
+
+fn inject_version_negotiation(
+    pair: &mut Pair,
+    src_cid: ConnectionId,
+    dst_cid: ConnectionId,
+    versions: &[u32],
+    suffix: &[u8],
+) {
+    let mut packet = vec![];
+    // The fixed bit is part of the unstructured data in a VN header.
+    Header::VersionNegotiate {
+        random: 0,
+        src_cid,
+        dst_cid,
+    }
+    .encode(&mut packet);
+    for version in versions {
+        packet.extend_from_slice(&version.to_be_bytes());
+    }
+    packet.extend_from_slice(suffix);
+    pair.client
+        .inbound
+        .push_back((pair.time, None, packet.as_slice().into()));
+}
+
+fn assert_version_negotiation_failed(pair: &mut Pair, client: ConnectionHandle) {
+    loop {
+        match pair.client_conn_mut(client).poll() {
+            Some(Event::ConnectionLost {
+                reason: ConnectionError::TransportError(error),
+            }) => {
+                assert_eq!(error.code, TransportErrorCode::VERSION_NEGOTIATION_ERROR);
+                break;
+            }
+            Some(Event::HandshakeDataReady) => {}
+            event => panic!("expected Version Negotiation failure before Connected, got {event:?}"),
+        }
+    }
+}
+
+struct VersionNegotiationTestInitial {
+    version: u32,
+    src_cid: ConnectionId,
+    dst_cid: ConnectionId,
+}
+
+impl VersionNegotiationTestInitial {
+    fn parse(packet: &[u8]) -> Self {
+        let version = u32::from_be_bytes(packet[1..5].try_into().unwrap());
+        let mut cids = &packet[5..];
+        let dst_cid = ConnectionId::decode_long(&mut cids).unwrap();
+        let src_cid = ConnectionId::decode_long(&mut cids).unwrap();
+        Self {
+            version,
+            src_cid,
+            dst_cid,
+        }
+    }
 }
 
 #[test]
@@ -260,7 +612,7 @@ fn quic_version_config_requires_local_opt_in() {
     );
 
     let mut both_versions = EndpointConfig::default();
-    both_versions.supported_versions(vec![1, QUIC_VERSION_2]);
+    both_versions.supported_versions(vec![QUIC_VERSION_2]);
     let mut pair = Pair::new_from_endpoint(
         Endpoint::new(Arc::new(both_versions), None, true),
         Endpoint::new(Default::default(), Some(Arc::new(server_config())), true),

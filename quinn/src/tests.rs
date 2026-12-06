@@ -807,6 +807,84 @@ async fn zero_rtt() {
     endpoint.wait_idle().await;
 }
 
+#[tokio::test]
+async fn quic_incompatible_vn_rejects_original_early_data() {
+    let _guard = subscribe();
+    timeout(Duration::from_secs(5), async {
+        let mut factory = EndpointFactory::new();
+        let original_server = factory.endpoint();
+        factory
+            .endpoint_config
+            .supported_versions(vec![1, crate::QUIC_VERSION_2]);
+        let client = factory.endpoint();
+        factory
+            .endpoint_config
+            .supported_versions(vec![crate::QUIC_VERSION_2]);
+        let mut transport = TransportConfig::default();
+        transport.receive_window(8u32.into());
+        let replacement_server = factory.endpoint_with_config(transport);
+
+        // Establish a v1 connection and receive a server flight with a resumption ticket.
+        let (warm_client, warm_server) = join!(
+            client
+                .connect(original_server.local_addr().unwrap(), "localhost")
+                .unwrap(),
+            async { original_server.accept().await.unwrap().await },
+        );
+        let warm_client = warm_client.unwrap();
+        let warm_server = warm_server.unwrap();
+        let mut ready = warm_server.open_uni().await.unwrap();
+        ready.write_all(b"ready").await.unwrap();
+        ready.finish().unwrap();
+        let mut ready = warm_client.accept_uni().await.unwrap();
+        assert_eq!(ready.read_to_end(5).await.unwrap(), b"ready");
+
+        let connection = client
+            .connect(replacement_server.local_addr().unwrap(), "localhost")
+            .unwrap()
+            .into_0rtt()
+            .expect("the original v1 attempt can send 0-RTT");
+        let mut early = connection.open_uni().await.unwrap();
+        early.write_all(b"early stream").await.unwrap();
+        early.finish().unwrap();
+        connection
+            .send_datagram(Bytes::from_static(b"early datagram"))
+            .unwrap();
+
+        let (authenticated, server) = join!(connection.authenticated(), async {
+            replacement_server.accept().await.unwrap().retry().unwrap();
+            replacement_server.accept().await.unwrap().await.unwrap()
+        });
+        authenticated.unwrap();
+        assert!(matches!(
+            early.stopped().await,
+            Err(crate::StoppedError::ZeroRttRejected)
+        ));
+
+        let ((), received) = join!(
+            async {
+                let mut stream = connection.open_uni().await.unwrap();
+                stream.write_all(b"new stream").await.unwrap();
+                stream.finish().unwrap();
+            },
+            async {
+                let mut stream = server.accept_uni().await.unwrap();
+                stream.read_to_end(20).await.unwrap()
+            },
+        );
+        assert_eq!(received, b"new stream");
+        connection
+            .send_datagram(Bytes::from_static(b"new datagram"))
+            .unwrap();
+        assert_eq!(
+            server.read_datagram().await.unwrap().as_ref(),
+            b"new datagram"
+        );
+    })
+    .await
+    .expect("the logical Connecting should complete after Version Negotiation and Retry");
+}
+
 #[test]
 #[cfg_attr(
     any(target_os = "solaris", target_os = "illumos"),

@@ -13,7 +13,7 @@ use super::{
     StreamHalf, ThinRetransmits,
 };
 use crate::{
-    Dir, MAX_STREAM_COUNT, Side, StreamId, TransportError, VarInt,
+    Dir, MAX_STREAM_COUNT, Side, StreamId, TransportConfig, TransportError, VarInt,
     coding::BufMutExt,
     connection::stats::FrameStats,
     frame::{self, FrameStruct, StreamMetaVec},
@@ -245,6 +245,29 @@ impl StreamsState {
         self.buffered_data = 0;
         self.connection_blocked.clear();
         self.data_blocked_limit = None;
+    }
+
+    /// Reset the discarded attempt's early streams and restore the local limits that
+    /// were advertised in the replacement attempt's transport parameters.
+    pub(crate) fn reset_for_version_retry(
+        &mut self,
+        config: &TransportConfig,
+        pending: &mut Retransmits,
+    ) {
+        self.zero_rtt_rejected();
+        self.events.clear();
+        self.max_data = 0;
+        self.streams_blocked = [false; 2];
+
+        *pending = Retransmits::default();
+        self.sent_max_data = config.receive_window;
+        pending.max_data = self.local_max_data > self.sent_max_data.into_inner();
+        self.sent_max_remote[Dir::Uni as usize] = config.max_concurrent_uni_streams.into();
+        self.sent_max_remote[Dir::Bi as usize] = config.max_concurrent_bidi_streams.into();
+        for dir in Dir::iter() {
+            pending.max_stream_id[dir as usize] =
+                self.max_remote[dir as usize] > self.sent_max_remote[dir as usize];
+        }
     }
 
     /// Process incoming stream frame

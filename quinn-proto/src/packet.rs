@@ -66,6 +66,28 @@ impl PartialDecode {
         self.plain_header.as_initial()
     }
 
+    pub(crate) fn version(&self) -> Option<u32> {
+        match self.plain_header {
+            ProtectedHeader::Initial(ProtectedInitialHeader { version, .. })
+            | ProtectedHeader::Long { version, .. }
+            | ProtectedHeader::Retry { version, .. } => Some(version),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn version_negotiation(&self) -> Option<(ConnectionId, ConnectionId, &[u8])> {
+        match self.plain_header {
+            ProtectedHeader::VersionNegotiate {
+                src_cid, dst_cid, ..
+            } => Some((
+                src_cid,
+                dst_cid,
+                &self.buf.get_ref()[self.buf.position() as usize..],
+            )),
+            _ => None,
+        }
+    }
+
     pub(crate) fn has_long_header(&self) -> bool {
         !matches!(self.plain_header, ProtectedHeader::Short { .. })
     }
@@ -581,10 +603,11 @@ impl ProtectedHeader {
         grease_quic_bit: bool,
     ) -> Result<Self, PacketDecodeError> {
         let first = buf.get::<u8>()?;
-        if !grease_quic_bit && first & FIXED_BIT == 0 {
-            return Err(PacketDecodeError::InvalidHeader("fixed bit unset"));
-        }
+        let valid_fixed_bit = grease_quic_bit || first & FIXED_BIT != 0;
         if first & LONG_HEADER_FORM == 0 {
+            if !valid_fixed_bit {
+                return Err(PacketDecodeError::InvalidHeader("fixed bit unset"));
+            }
             let spin = first & SPIN_BIT != 0;
 
             Ok(Self::Short {
@@ -609,6 +632,9 @@ impl ProtectedHeader {
                 });
             }
 
+            if !valid_fixed_bit {
+                return Err(PacketDecodeError::InvalidHeader("fixed bit unset"));
+            }
             if !supported_versions.contains(&version) {
                 return Err(PacketDecodeError::UnsupportedVersion {
                     src_cid,
