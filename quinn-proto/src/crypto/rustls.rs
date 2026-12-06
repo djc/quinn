@@ -487,10 +487,10 @@ impl QuicServerConfig {
         if matches!(version, Version::V2) {
             // rustls 0.23.46 does not bind TLS tickets to a QUIC version.
             let mut config = self.inner.as_ref().clone();
+            // A disabled store and ticketer also prevent issuance if a peer requests tickets.
             config.session_storage = Arc::new(NoServerSessionStorage {});
             config.ticketer = Arc::new(DisabledTicketer);
             config.send_tls13_tickets = 0;
-            config.max_tls13_tickets = 0;
             config.max_early_data_size = 0;
             Arc::new(config)
         } else {
