@@ -41,9 +41,10 @@
 //! # QUIC version 2
 //!
 //! Add [`QUIC_VERSION_2`] to the endpoint's supported versions on both peers. The client
-//! starts with version 1 by default. It can start a new attempt on a locally supported
-//! version after receiving a Version Negotiation packet. To send a version 2 Initial on
-//! the first attempt, also select it in the client configuration:
+//! starts with version 1 by default. After a Version Negotiation packet, it can start one
+//! new attempt on a locally supported alternative and authenticate the choice in a new TLS
+//! handshake. This can add a round trip. To send a version 2 Initial on the first attempt,
+//! also select it in the client configuration:
 //!
 //! ```
 //! # fn configure(endpoint: &mut quinn::EndpointConfig, client: &mut quinn::ClientConfig) {

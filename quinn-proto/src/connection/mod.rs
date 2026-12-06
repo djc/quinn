@@ -166,10 +166,7 @@ pub struct Connection {
     orig_rem_cid: ConnectionId,
     /// Destination ConnectionId sent by the client on the first Initial
     initial_dst_cid: ConnectionId,
-    /// Original version if this is the fresh attempt after incompatible Version Negotiation
-    version_retry_from: Option<u32>,
-    /// The original handshake is frozen until the endpoint builds a fresh attempt.
-    version_retry_pending: bool,
+    version_retry: VersionRetry,
     /// The value that the server included in the Source Connection ID field of a Retry packet, if
     /// one was received
     retry_src_cid: Option<ConnectionId>,
@@ -275,11 +272,12 @@ impl Connection {
         } = args;
         let pref_addr_cid = side_args.pref_addr_cid();
         let path_validated = side_args.path_validated();
-        let version_retry_from = match &side_args {
+        let version_retry = match side_args {
             SideArgs::Client {
-                version_retry_from, ..
-            } => *version_retry_from,
-            SideArgs::Server { .. } => None,
+                version_retry_from: Some(original_version),
+                ..
+            } => VersionRetry::Retried { original_version },
+            _ => VersionRetry::Initial,
         };
         let connection_side = ConnectionSide::new(side_args, version);
         let side = connection_side.side();
@@ -324,8 +322,7 @@ impl Connection {
             peer_params: TransportParameters::default(),
             orig_rem_cid: rem_cid,
             initial_dst_cid: init_cid,
-            version_retry_from,
-            version_retry_pending: false,
+            version_retry,
             retry_src_cid: None,
             events: VecDeque::new(),
             endpoint_events: VecDeque::new(),
@@ -388,7 +385,7 @@ impl Connection {
         if side.is_client() {
             // Kick off the connection
             this.write_crypto();
-            if version_retry_from.is_none() {
+            if matches!(this.version_retry, VersionRetry::Initial) {
                 this.init_0rtt();
             }
         }
@@ -484,7 +481,7 @@ impl Connection {
         buf: &mut Vec<u8>,
     ) -> Option<Transmit> {
         assert!(max_datagrams != 0);
-        if self.version_retry_pending {
+        if self.version_retry_pending() {
             return None;
         }
         let max_datagrams = match self.config.enable_segmentation_offload {
@@ -1178,7 +1175,7 @@ impl Connection {
                 first_decode,
                 remaining,
             }) => {
-                if self.version_retry_pending {
+                if self.version_retry_pending() {
                     return;
                 }
                 // If this packet could initiate a migration and we're a client or a server that
@@ -1232,7 +1229,9 @@ impl Connection {
                 }
             }
             ReplaceHandshake(now, result) => {
-                self.version_retry_pending = false;
+                if self.version_retry_pending() {
+                    self.version_retry = VersionRetry::Initial;
+                }
                 if !self.state.is_handshake() {
                     return;
                 }
@@ -1458,7 +1457,7 @@ impl Connection {
     /// Whether a version restart has invalidated pending transmits.
     #[doc(hidden)]
     pub fn version_retry_pending(&self) -> bool {
-        self.version_retry_pending
+        matches!(self.version_retry, VersionRetry::Pending)
     }
 
     /// Whether there are any pending retransmits
@@ -2444,7 +2443,7 @@ impl Connection {
         if !self.side.is_client()
             || !matches!(&self.state, State::Handshake(state) if !state.rem_cid_set)
             || self.retry_src_cid.is_some()
-            || self.version_retry_from.is_some()
+            || !matches!(self.version_retry, VersionRetry::Initial)
             || self.spaces[SpaceId::Initial].next_packet_number == 0
             || dst_cid != self.handshake_cid
             || src_cid != self.initial_dst_cid
@@ -2468,7 +2467,7 @@ impl Connection {
         let Some(version) = self.preferred_version(offered) else {
             return Err(ConnectionError::VersionMismatch);
         };
-        self.version_retry_pending = true;
+        self.version_retry = VersionRetry::Pending;
         for &timer in &Timer::VALUES {
             self.timers.stop(timer);
         }
@@ -2857,7 +2856,7 @@ impl Connection {
                         )
                     })?;
 
-                    if self.version_retry_from.is_some() {
+                    if matches!(self.version_retry, VersionRetry::Retried { .. }) {
                         self.streams.reset_for_version_retry(
                             &self.config,
                             &mut self.spaces[SpaceId::Data].pending,
@@ -2899,7 +2898,9 @@ impl Connection {
                 }
 
                 self.events.push_back(Event::Connected);
-                if self.version_retry_from.is_some() && self.datagrams.send_blocked {
+                if matches!(self.version_retry, VersionRetry::Retried { .. })
+                    && self.datagrams.send_blocked
+                {
                     self.datagrams.send_blocked = false;
                     self.events.push_back(Event::DatagramsUnblocked);
                 }
@@ -3781,7 +3782,7 @@ impl Connection {
 
     /// Handle transport parameters received from the peer
     fn handle_peer_params(&mut self, params: TransportParameters) -> Result<(), TransportError> {
-        if let Some(original) = self.version_retry_from {
+        if let VersionRetry::Retried { original_version } = self.version_retry {
             let (chosen, available) = match &params.version_information {
                 Some(info) => (info.chosen, info.available.as_slice()),
                 // RFC 9368 §8: assume a legacy server supports only QUICv1.
@@ -3794,7 +3795,7 @@ impl Connection {
             };
             if chosen != self.version
                 || available.is_empty()
-                || available.contains(&original)
+                || available.contains(&original_version)
                 || self.preferred_version(|version| {
                     version == self.version || available.contains(&version)
                 }) != Some(self.version)
@@ -4121,7 +4122,18 @@ impl fmt::Debug for Connection {
     }
 }
 
-/// Fields of `Connection` specific to it being client-side or server-side
+/// Progress of the client's one permitted version retry.
+enum VersionRetry {
+    Initial,
+    /// Pause the old handshake until the endpoint responds to the retry request.
+    Pending,
+    /// The new attempt must authenticate the version choice against the original version.
+    Retried {
+        original_version: u32,
+    },
+}
+
+/// Fields of `Connection` specific to its role.
 enum ConnectionSide {
     Client {
         /// Sent in every outgoing Initial packet. Always empty after Initial keys are discarded
@@ -4135,28 +4147,6 @@ enum ConnectionSide {
 }
 
 impl ConnectionSide {
-    fn remote_may_migrate(&self) -> bool {
-        match self {
-            Self::Server { server_config } => server_config.migration,
-            Self::Client { .. } => false,
-        }
-    }
-
-    fn is_client(&self) -> bool {
-        self.side().is_client()
-    }
-
-    fn is_server(&self) -> bool {
-        self.side().is_server()
-    }
-
-    fn side(&self) -> Side {
-        match *self {
-            Self::Client { .. } => Side::Client,
-            Self::Server { .. } => Side::Server,
-        }
-    }
-
     fn new(side: SideArgs, version: u32) -> Self {
         match side {
             SideArgs::Client {
@@ -4179,6 +4169,28 @@ impl ConnectionSide {
                 pref_addr_cid: _,
                 path_validated: _,
             } => Self::Server { server_config },
+        }
+    }
+
+    fn remote_may_migrate(&self) -> bool {
+        match self {
+            Self::Server { server_config } => server_config.migration,
+            Self::Client { .. } => false,
+        }
+    }
+
+    fn is_client(&self) -> bool {
+        self.side().is_client()
+    }
+
+    fn is_server(&self) -> bool {
+        self.side().is_server()
+    }
+
+    fn side(&self) -> Side {
+        match *self {
+            Self::Client { .. } => Side::Client,
+            Self::Server { .. } => Side::Server,
         }
     }
 }

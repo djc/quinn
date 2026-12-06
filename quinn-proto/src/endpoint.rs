@@ -360,9 +360,15 @@ impl Endpoint {
             remote,
             local_ip: None,
         };
-        let (init_cid, loc_cid, conn) =
-            self.start_client_attempt(now, ch, &config, remote, server_name, None)?;
-        self.register_connection(ch, init_cid, loc_cid, None, addresses, Side::Client);
+        let attempt = self.start_client_attempt(now, ch, &config, remote, server_name, None)?;
+        self.register_connection(
+            ch,
+            attempt.initial_dst_cid,
+            attempt.local_cid,
+            None,
+            addresses,
+            Side::Client,
+        );
         if matches!(config.version, 1 | QUIC_VERSION_2)
             && self.config.supported_versions.contains(&1)
             && self.config.supported_versions.contains(&QUIC_VERSION_2)
@@ -372,72 +378,7 @@ impl Endpoint {
                 server_name: server_name.into(),
             });
         }
-        Ok((ch, conn))
-    }
-
-    fn start_client_attempt(
-        &mut self,
-        now: Instant,
-        ch: ConnectionHandle,
-        config: &ClientConfig,
-        remote: SocketAddr,
-        server_name: &str,
-        retry_from: Option<(u32, ConnectionId)>,
-    ) -> Result<(ConnectionId, ConnectionId, Connection), ConnectError> {
-        let mut remote_id = (config.initial_dst_cid_provider)();
-        if let Some((_, previous_id)) = retry_from {
-            // A custom provider may return the same CID for both attempts.
-            while remote_id == previous_id {
-                remote_id = ConnectionId::new(&self.rng.random::<[u8; MAX_CID_SIZE]>());
-            }
-        }
-        trace!(initial_dcid = %remote_id);
-
-        let loc_cid = self.new_cid(RouteDatagramTo::Connection(ch));
-        let params = TransportParameters::new(
-            &config.transport,
-            &self.config,
-            self.local_cid_generator.as_ref(),
-            loc_cid,
-            None,
-            config.version,
-            &mut self.rng,
-        );
-        let tls = config
-            .crypto
-            .clone()
-            .start_session(config.version, server_name, &params)
-            .inspect_err(|_| {
-                // Remove just issued connection id
-                self.index.connection_ids.remove(&loc_cid);
-            })?;
-
-        let mut rng_seed = [0; 32];
-        self.rng.fill_bytes(&mut rng_seed);
-        let conn = Connection::new(
-            tls,
-            ConnectionArgs {
-                endpoint_config: self.config.clone(),
-                transport_config: config.transport.clone(),
-                init_cid: remote_id,
-                loc_cid,
-                rem_cid: remote_id,
-                remote,
-                local_ip: None,
-                local_cid_len: self.local_cid_generator.cid_len(),
-                local_cid_lifetime: self.local_cid_generator.cid_lifetime(),
-                now,
-                version: config.version,
-                allow_mtud: self.allow_mtud,
-                rng_seed,
-                side_args: SideArgs::Client {
-                    token_store: config.token_store.clone(),
-                    server_name: server_name.into(),
-                    version_retry_from: retry_from.map(|(version, _)| version),
-                },
-            },
-        );
-        Ok((remote_id, loc_cid, conn))
+        Ok((ch, attempt.connection))
     }
 
     fn retry_version(
@@ -457,18 +398,90 @@ impl Endpoint {
         else {
             return Err(ConnectError::UnsupportedVersion);
         };
-        let retry_from = (config.version, meta.init_cid);
+        let previous = PreviousClientAttempt {
+            version: config.version,
+            initial_dst_cid: meta.init_cid,
+        };
         let remote = meta.addresses.remote;
         config.version = version;
-        let (init_cid, loc_cid, conn) =
-            self.start_client_attempt(now, ch, &config, remote, &server_name, Some(retry_from))?;
+        let attempt =
+            self.start_client_attempt(now, ch, &config, remote, &server_name, Some(previous))?;
 
         let meta = &mut self.connections[ch];
-        meta.init_cid = init_cid;
-        if let Some(old_cid) = meta.loc_cids.insert(0, loc_cid) {
+        meta.init_cid = attempt.initial_dst_cid;
+        if let Some(old_cid) = meta.loc_cids.insert(0, attempt.local_cid) {
             self.index.retire(old_cid);
         }
-        Ok(conn)
+        Ok(attempt.connection)
+    }
+
+    fn start_client_attempt(
+        &mut self,
+        now: Instant,
+        ch: ConnectionHandle,
+        config: &ClientConfig,
+        remote: SocketAddr,
+        server_name: &str,
+        retry_from: Option<PreviousClientAttempt>,
+    ) -> Result<ClientAttempt, ConnectError> {
+        let mut initial_dst_cid = (config.initial_dst_cid_provider)();
+        if let Some(previous) = &retry_from {
+            // A custom provider may return the same CID for both attempts.
+            while initial_dst_cid == previous.initial_dst_cid {
+                initial_dst_cid = ConnectionId::new(&self.rng.random::<[u8; MAX_CID_SIZE]>());
+            }
+        }
+        trace!(initial_dcid = %initial_dst_cid);
+
+        let local_cid = self.new_cid(RouteDatagramTo::Connection(ch));
+        let params = TransportParameters::new(
+            &config.transport,
+            &self.config,
+            self.local_cid_generator.as_ref(),
+            local_cid,
+            None,
+            config.version,
+            &mut self.rng,
+        );
+        let tls = config
+            .crypto
+            .clone()
+            .start_session(config.version, server_name, &params)
+            .inspect_err(|_| {
+                // TLS failed before the endpoint registered the attempt.
+                self.index.retire(local_cid);
+            })?;
+
+        let mut rng_seed = [0; 32];
+        self.rng.fill_bytes(&mut rng_seed);
+        let conn = Connection::new(
+            tls,
+            ConnectionArgs {
+                endpoint_config: self.config.clone(),
+                transport_config: config.transport.clone(),
+                init_cid: initial_dst_cid,
+                loc_cid: local_cid,
+                rem_cid: initial_dst_cid,
+                remote,
+                local_ip: None,
+                local_cid_len: self.local_cid_generator.cid_len(),
+                local_cid_lifetime: self.local_cid_generator.cid_lifetime(),
+                now,
+                version: config.version,
+                allow_mtud: self.allow_mtud,
+                rng_seed,
+                side_args: SideArgs::Client {
+                    token_store: config.token_store.clone(),
+                    server_name: server_name.into(),
+                    version_retry_from: retry_from.map(|previous| previous.version),
+                },
+            },
+        );
+        Ok(ClientAttempt {
+            initial_dst_cid,
+            local_cid,
+            connection: conn,
+        })
     }
 
     fn send_new_identifiers(
@@ -1306,7 +1319,10 @@ pub(crate) struct ConnectionMeta {
     /// Reset token provided by the peer for the CID we're currently sending to, and the address
     /// being sent to
     reset_token: Option<(SocketAddr, ResetToken)>,
-    /// Client configuration retained until the first handshake makes progress or is replaced
+    /// Client configuration for a single version retry.
+    ///
+    /// The endpoint releases it on retry, CID issuance, or connection removal. Endpoints with
+    /// zero-length CIDs do not issue new IDs, so they release it on retry or removal.
     version_retry: Option<ClientVersionRetry>,
 }
 
@@ -1314,6 +1330,17 @@ pub(crate) struct ConnectionMeta {
 struct ClientVersionRetry {
     config: ClientConfig,
     server_name: String,
+}
+
+struct ClientAttempt {
+    initial_dst_cid: ConnectionId,
+    local_cid: ConnectionId,
+    connection: Connection,
+}
+
+struct PreviousClientAttempt {
+    version: u32,
+    initial_dst_cid: ConnectionId,
 }
 
 /// Internal identifier for a `Connection` currently associated with an endpoint

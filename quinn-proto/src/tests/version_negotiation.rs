@@ -1,4 +1,4 @@
-use std::{mem, sync::Arc};
+use std::{collections::VecDeque, mem, sync::Arc};
 
 use assert_matches::assert_matches;
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
@@ -75,7 +75,7 @@ fn explicit_quic_v2_version_information() {
 }
 
 #[test]
-fn quic_versioned_resumption_uses_connection_configuration() {
+fn quic_versioned_resumption_preserves_v1_0rtt() {
     let _guard = subscribe();
     let mut endpoint_config = EndpointConfig::default();
     endpoint_config.supported_versions(vec![1, QUIC_VERSION_2]);
@@ -84,14 +84,14 @@ fn quic_versioned_resumption_uses_connection_configuration() {
     let client = client_config();
 
     // The full v2 handshake should leave the shared v1 ticket usable.
-    for (version, resumed) in [(1, false), (QUIC_VERSION_2, false), (1, true)] {
+    for (version, early_data) in [(1, false), (QUIC_VERSION_2, false), (1, true)] {
         let mut pair = Pair::new(endpoint_config.clone(), server.clone());
         let mut config = client.clone();
         config.version(version);
         let (client, _) = pair.connect_with(config);
         let connection = pair.client_conn_mut(client);
-        assert_eq!(connection.has_0rtt(), resumed);
-        assert_eq!(connection.accepted_0rtt(), resumed);
+        assert_eq!(connection.has_0rtt(), early_data);
+        assert_eq!(connection.accepted_0rtt(), early_data);
     }
 }
 
@@ -551,20 +551,30 @@ fn quic_v2_handshake_recovers_from_initial_loss_and_reordering() {
     let (initial, remaining) = decode(flight);
     assert_eq!(initial.version(), Some(QUIC_VERSION_2));
     assert!(initial.is_initial());
+    // Deliver Handshake packets before Initials, regardless of datagram boundaries.
+    let mut delayed = VecDeque::from([(time, ecn, initial.data().into())]);
+    let mut flight = mem::take(&mut pair.client.inbound);
     if let Some(remaining) = remaining {
-        pair.client.inbound.push_front((time, ecn, remaining));
+        flight.push_front((time, ecn, remaining));
     }
-    assert!(pair.client.inbound.iter().any(|(_, _, datagram)| {
-        decode(datagram.clone()).0.space() == Some(SpaceId::Handshake)
-    }));
-
-    // Deliver the rest of the server flight before its Initial.
+    for (arrival, ecn, datagram) in flight {
+        let mut remaining = Some(datagram);
+        while let Some(bytes) = remaining {
+            let (packet, rest) = decode(bytes);
+            let queue = if packet.space() == Some(SpaceId::Handshake) {
+                &mut pair.client.inbound
+            } else {
+                &mut delayed
+            };
+            queue.push_back((arrival, ecn, packet.data().into()));
+            remaining = rest;
+        }
+    }
+    assert!(!pair.client.inbound.is_empty());
     pair.client.drive_incoming(time, pair.server.addr);
     pair.client.drive_outgoing(time);
     assert!(pair.client_conn_mut(client).is_handshaking());
-    pair.client
-        .inbound
-        .push_front((time, ecn, initial.data().into()));
+    pair.client.inbound.append(&mut delayed);
 
     assert!(!pair.drive_bounded());
     let server = pair.server.assert_accept();
