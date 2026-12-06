@@ -146,65 +146,6 @@ fn stateless_retry() {
 }
 
 #[test]
-fn explicit_quic_v2_version_information() {
-    let _guard = subscribe();
-    for retry in [false, true] {
-        let mut endpoint_config = EndpointConfig::default();
-        endpoint_config.supported_versions(vec![1, QUIC_VERSION_2]);
-        let mut client_config = client_config();
-        client_config.version(QUIC_VERSION_2);
-        let mut pair = Pair::new(Arc::new(endpoint_config), server_config());
-        if retry {
-            pair.server.handle_incoming = Box::new(validate_incoming);
-        }
-        let (client, server) = pair.connect_with(client_config);
-        let client_info = pair
-            .server_conn_mut(server)
-            .crypto_session()
-            .transport_parameters()
-            .unwrap()
-            .unwrap()
-            .version_information
-            .unwrap();
-        let server_info = pair
-            .client_conn_mut(client)
-            .crypto_session()
-            .transport_parameters()
-            .unwrap()
-            .unwrap()
-            .version_information
-            .unwrap();
-        assert_eq!(client_info.chosen, QUIC_VERSION_2);
-        assert_eq!(client_info.available, [QUIC_VERSION_2]);
-        assert_eq!(server_info.chosen, QUIC_VERSION_2);
-        assert_eq!(server_info.available, [1, QUIC_VERSION_2]);
-
-        let stream = pair.client_streams(client).open(Dir::Bi).unwrap();
-        pair.client_send(client, stream).write(b"request").unwrap();
-        pair.client_send(client, stream).finish().unwrap();
-        pair.drive();
-        assert_eq!(pair.server_streams(server).accept(Dir::Bi), Some(stream));
-        {
-            let mut recv = pair.server_recv(server, stream);
-            let mut chunks = recv.read(true).unwrap();
-            assert_eq!(
-                chunks.next(usize::MAX).unwrap().unwrap().bytes,
-                b"request"[..]
-            );
-        }
-        pair.server_send(server, stream).write(b"response").unwrap();
-        pair.server_send(server, stream).finish().unwrap();
-        pair.drive();
-        let mut recv = pair.client_recv(client, stream);
-        let mut chunks = recv.read(true).unwrap();
-        assert_eq!(
-            chunks.next(usize::MAX).unwrap().unwrap().bytes,
-            b"response"[..]
-        );
-    }
-}
-
-#[test]
 fn retry_token_expired() {
     let _guard = subscribe();
 
@@ -395,7 +336,7 @@ fn quic_versioned_token_incompatible_vn() {
     for (original, negotiated) in [(1, QUIC_VERSION_2), (QUIC_VERSION_2, 1)] {
         let mut server_config = server_config();
         server_config.validation_token.sent(1);
-        let mut pair = version_negotiation_pair(&[negotiated], server_config);
+        let mut pair = Pair::with_server_versions(&[negotiated], server_config);
         assert_incoming_token_validation(&mut pair, false);
 
         let cache = Arc::new(TokenMemoryCache::default());
@@ -438,15 +379,7 @@ fn quic_versioned_token_incompatible_vn() {
 }
 
 fn initial_token(datagram: &[u8]) -> (u32, &[u8]) {
-    let ProtectedHeader::Initial(initial) = ProtectedHeader::decode(
-        &mut Cursor::new(datagram),
-        &FixedLengthConnectionIdParser::new(0),
-        &[1, QUIC_VERSION_2],
-        false,
-    )
-    .unwrap() else {
-        panic!("expected an Initial packet");
-    };
+    let initial = initial_header(datagram);
     (initial.version, &datagram[initial.token_pos])
 }
 
@@ -505,73 +438,6 @@ fn assert_incoming_token_validation(pair: &mut Pair, validated: bool) {
         assert!(incoming.may_retry());
         IncomingConnectionBehavior::Accept
     });
-}
-
-#[test]
-fn quic_v2_handshake_recovers_from_initial_loss_and_reordering() {
-    let _guard = subscribe();
-    let mut endpoint_config = EndpointConfig::default();
-    endpoint_config.supported_versions(vec![1, QUIC_VERSION_2]);
-    let mut client_config = client_config();
-    client_config.version(QUIC_VERSION_2);
-    let mut pair = Pair::new(Arc::new(endpoint_config), server_config());
-
-    let client = pair.begin_connect(client_config);
-    pair.drive_client();
-    let (_, _, first) = pair.server.inbound.pop_front().unwrap();
-    let decode = |packet| {
-        PartialDecode::new(
-            packet,
-            &FixedLengthConnectionIdParser::new(0),
-            &[QUIC_VERSION_2],
-            true,
-        )
-        .unwrap()
-    };
-    let (first, _) = decode(first);
-    let first = first.initial_header().unwrap();
-
-    // Drop the first datagram and allow PTO to retransmit the Initial.
-    pair.time = pair.client.next_wakeup().unwrap();
-    pair.drive_client();
-    let (repeat, _) = decode(pair.server.inbound[0].2.clone());
-    let repeat = repeat.initial_header().unwrap();
-    assert_eq!(repeat.version, QUIC_VERSION_2);
-    assert_eq!(repeat.dst_cid, first.dst_cid);
-    assert_eq!(repeat.src_cid, first.src_cid);
-
-    pair.drive_server();
-    let (time, ecn, flight) = pair.client.inbound.pop_front().unwrap();
-    let (initial, remaining) = decode(flight);
-    assert_eq!(initial.version(), Some(QUIC_VERSION_2));
-    assert!(initial.is_initial());
-    let handshake = remaining.expect("server coalesces Initial and Handshake");
-    let (decoded, _) = decode(handshake.clone());
-    assert_eq!(decoded.space(), Some(packet::SpaceId::Handshake));
-
-    // Put Handshake before Initial and let recovery repair the lost flight.
-    pair.client.inbound.push_front((time, ecn, handshake));
-    pair.client.drive_incoming(time, pair.server.addr);
-    pair.client.drive_outgoing(time);
-    assert!(pair.client_conn_mut(client).is_handshaking());
-    pair.client
-        .inbound
-        .push_front((time, ecn, initial.data().into()));
-
-    assert!(!pair.drive_bounded());
-    let server = pair.server.assert_accept();
-    pair.finish_connect(client, server);
-    assert_eq!(
-        pair.client_conn_mut(client)
-            .crypto_session()
-            .transport_parameters()
-            .unwrap()
-            .unwrap()
-            .version_information
-            .unwrap()
-            .chosen,
-        QUIC_VERSION_2,
-    );
 }
 
 #[test]

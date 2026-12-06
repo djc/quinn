@@ -21,7 +21,10 @@ use tracing::{info_span, trace};
 
 use super::crypto::rustls::{QuicClientConfig, QuicServerConfig, configured_provider};
 use super::*;
-use crate::{Accepting, Duration, Instant};
+use crate::{
+    Accepting, Duration, Instant,
+    packet::{FixedLengthConnectionIdParser, ProtectedHeader, ProtectedInitialHeader},
+};
 
 pub(super) const DEFAULT_MTU: usize = 1452;
 
@@ -57,6 +60,17 @@ impl Pair {
         let client = Endpoint::new(endpoint_config, None, true);
 
         Self::new_from_endpoint(client, server)
+    }
+
+    pub(super) fn with_server_versions(versions: &[u32], server_config: ServerConfig) -> Self {
+        let mut client = EndpointConfig::default();
+        client.supported_versions(vec![QUIC_VERSION_2, 1]);
+        let mut server = EndpointConfig::default();
+        server.supported_versions(versions.to_vec());
+        Self::new_from_endpoint(
+            Endpoint::new(Arc::new(client), None, true),
+            Endpoint::new(Arc::new(server), Some(Arc::new(server_config)), true),
+        )
     }
 
     pub(super) fn new_from_endpoint(client: Endpoint, server: Endpoint) -> Self {
@@ -313,6 +327,19 @@ pub(super) enum IncomingConnectionBehavior {
     Reject,
     Retry,
     Wait,
+}
+
+pub(super) fn initial_header(datagram: &[u8]) -> ProtectedInitialHeader {
+    assert_matches!(
+        ProtectedHeader::decode(
+            &mut io::Cursor::new(datagram),
+            &FixedLengthConnectionIdParser::new(0),
+            &[1, QUIC_VERSION_2],
+            true,
+        )
+        .unwrap(),
+        ProtectedHeader::Initial(header) => header
+    )
 }
 
 pub(super) fn validate_incoming(incoming: &Incoming) -> IncomingConnectionBehavior {

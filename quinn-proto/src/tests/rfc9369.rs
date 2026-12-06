@@ -1,55 +1,15 @@
 use bytes::BytesMut;
 use hex_literal::hex;
+use rustls::quic::Version;
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+use wasm_bindgen_test::wasm_bindgen_test as test;
 
+use super::server_config;
 use crate::{
     ConnectionId, QUIC_VERSION_2, Side,
-    crypto::rustls,
+    crypto::rustls::{configured_provider, initial_keys, initial_suite_from_provider},
     packet::{FixedLengthConnectionIdParser, Header, PartialDecode},
 };
-
-// RFC 9369 Appendix A uses this destination CID to derive both peers' Initial keys.
-const ORIGINAL_DST_CID: [u8; 8] = hex!("8394c8f03e515708");
-
-fn check_initial(
-    receiver: Side,
-    protected: &[u8],
-    packet_number: u64,
-    clear_header: &[u8],
-    expected_payload: &[u8],
-    payload_len: usize,
-) {
-    let suite = rustls::initial_suite_from_provider(&rustls::configured_provider()).unwrap();
-    let keys = rustls::initial_keys(
-        ::rustls::quic::Version::V2,
-        ConnectionId::new(&ORIGINAL_DST_CID),
-        receiver,
-        &suite,
-    );
-    let (partial, rest) = PartialDecode::new(
-        BytesMut::from(protected),
-        &FixedLengthConnectionIdParser::new(0),
-        &[QUIC_VERSION_2],
-        false,
-    )
-    .unwrap();
-    assert!(rest.is_none());
-
-    let mut packet = partial.finish(Some(keys.header.remote.as_ref())).unwrap();
-    let Header::Initial(header) = packet.header else {
-        panic!("expected an Initial");
-    };
-    assert_eq!(header.version, QUIC_VERSION_2);
-    assert_eq!(header.number.expand(0), packet_number);
-    assert_eq!(packet.header_data.as_ref(), clear_header);
-    keys.packet
-        .remote
-        .decrypt(packet_number, &packet.header_data, &mut packet.payload)
-        .unwrap();
-
-    let mut expected = expected_payload.to_vec();
-    expected.resize(payload_len, 0);
-    assert_eq!(packet.payload.as_ref(), expected);
-}
 
 #[test]
 fn quic_v2_rfc9369_client_initial() {
@@ -147,20 +107,69 @@ fn quic_v2_rfc9369_retry() {
     .unwrap();
     assert!(rest.is_none());
     let retry = partial.finish(None).unwrap();
-    assert!(matches!(
-        retry.header,
-        Header::Retry {
-            version: QUIC_VERSION_2,
-            ..
-        }
-    ));
-    let (message, tag) = protected.split_at(protected.len() - 16);
+    let Header::Retry {
+        version,
+        dst_cid,
+        src_cid,
+    } = retry.header
+    else {
+        panic!("expected a Retry");
+    };
+    assert_eq!(version, QUIC_VERSION_2);
+    assert_eq!(dst_cid, ConnectionId::new(&[]));
+    assert_eq!(src_cid, ConnectionId::new(&hex!("f067a5502a4262b5")));
+    let (token, tag) = retry.payload.split_last_chunk::<16>().unwrap();
+    assert_eq!(token, b"token");
     assert_eq!(
-        super::server_config().crypto.retry_tag(
-            QUIC_VERSION_2,
+        server_config().crypto.retry_tag(
+            version,
             ConnectionId::new(&ORIGINAL_DST_CID),
-            message,
+            &protected[..protected.len() - tag.len()],
         ),
-        tag,
+        *tag,
     );
 }
+
+fn check_initial(
+    receiver: Side,
+    protected: &[u8],
+    packet_number: u64,
+    clear_header: &[u8],
+    expected_payload: &[u8],
+    payload_len: usize,
+) {
+    let suite = initial_suite_from_provider(&configured_provider()).unwrap();
+    let keys = initial_keys(
+        Version::V2,
+        ConnectionId::new(&ORIGINAL_DST_CID),
+        receiver,
+        &suite,
+    );
+    let (partial, rest) = PartialDecode::new(
+        BytesMut::from(protected),
+        &FixedLengthConnectionIdParser::new(0),
+        &[QUIC_VERSION_2],
+        false,
+    )
+    .unwrap();
+    assert!(rest.is_none());
+
+    let mut packet = partial.finish(Some(keys.header.remote.as_ref())).unwrap();
+    let Header::Initial(header) = packet.header else {
+        panic!("expected an Initial");
+    };
+    assert_eq!(header.version, QUIC_VERSION_2);
+    assert_eq!(header.number.expand(0), packet_number);
+    assert_eq!(packet.header_data.as_ref(), clear_header);
+    keys.packet
+        .remote
+        .decrypt(packet_number, &packet.header_data, &mut packet.payload)
+        .unwrap();
+
+    let mut expected = expected_payload.to_vec();
+    expected.resize(payload_len, 0);
+    assert_eq!(packet.payload.as_ref(), expected);
+}
+
+// RFC 9369 Appendix A uses this destination CID to derive both peers' Initial keys.
+const ORIGINAL_DST_CID: [u8; 8] = hex!("8394c8f03e515708");

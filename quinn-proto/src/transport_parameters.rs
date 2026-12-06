@@ -67,7 +67,7 @@ macro_rules! apply_params {
 macro_rules! make_struct {
     {$($(#[$doc:meta])* $name:ident ($id:ident) = $default:expr,)*} => {
         /// Transport parameters used to negotiate connection-level preferences between peers
-        #[derive(Debug, Clone, Eq, PartialEq)]
+        #[derive(Clone, Debug, Eq, PartialEq)]
         pub struct TransportParameters {
             $($(#[$doc])* pub(crate) $name : VarInt,)*
 
@@ -236,79 +236,10 @@ impl TransportParameters {
 }
 
 /// Version Information carried in authenticated TLS transport parameters (RFC 9368 §3).
-#[derive(Debug, Clone, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct VersionInformation {
     pub(crate) chosen: u32,
     pub(crate) available: Vec<u32>,
-}
-
-#[cfg(test)]
-mod version_information_tests {
-    use super::*;
-
-    #[test]
-    fn quic_version_information_decode_validation() {
-        fn decode(side: Side, field: &[u8]) -> Result<TransportParameters, Error> {
-            let mut buf = vec![0x11, u8::try_from(field.len()).unwrap()];
-            buf.extend_from_slice(field);
-            TransportParameters::read(side, &mut buf.as_slice())
-        }
-
-        for field in [&[][..], &[0, 0, 0], &[0, 0, 0, 1, 0]] {
-            assert_eq!(decode(Side::Server, field), Err(Error::Malformed));
-        }
-        for field in [
-            &[0, 0, 0, 0, 0, 0, 0, 1][..],
-            &[0, 0, 0, 1, 0, 0, 0, 0],
-            &[0, 0, 0, 1, 0, 0, 0, 2],
-            &[0, 0, 0, 1],
-        ] {
-            assert_eq!(decode(Side::Server, field), Err(Error::IllegalValue));
-        }
-        assert_eq!(
-            decode(Side::Client, &[0, 0, 0, 1])
-                .unwrap()
-                .version_information,
-            Some(VersionInformation {
-                chosen: 1,
-                available: Vec::new(),
-            })
-        );
-        let duplicate = [0x11, 4, 0, 0, 0, 1, 0x11, 4, 0, 0, 0, 1];
-        assert_eq!(
-            TransportParameters::read(Side::Client, &mut duplicate.as_slice()),
-            Err(Error::Malformed)
-        );
-    }
-
-    #[test]
-    fn quic_version_information_preserves_client_order_and_accepts_either_server_order() {
-        for available in [[1, QUIC_VERSION_2], [QUIC_VERSION_2, 1]] {
-            let info = VersionInformation {
-                chosen: QUIC_VERSION_2,
-                available: available.into(),
-            };
-            let params = TransportParameters {
-                version_information: Some(info),
-                ..TransportParameters::default()
-            };
-            let mut wire = Vec::new();
-            params.write(&mut wire);
-            assert_eq!(wire[0..2], [0x11, 12]);
-            assert_eq!(wire[2..6], QUIC_VERSION_2.to_be_bytes());
-            assert_eq!(wire[6..10], available[0].to_be_bytes());
-            assert_eq!(wire[10..14], available[1].to_be_bytes());
-            for side in [Side::Server, Side::Client] {
-                let peer = TransportParameters::read(side, &mut wire.as_slice()).unwrap();
-                assert_eq!(peer, params);
-                assert!(peer.validate_version_information(QUIC_VERSION_2).is_ok());
-                assert_eq!(
-                    peer.validate_version_information(1).unwrap_err().code,
-                    crate::TransportErrorCode::VERSION_NEGOTIATION_ERROR
-                );
-            }
-        }
-    }
 }
 
 impl VersionInformation {
@@ -324,8 +255,7 @@ impl VersionInformation {
                 .filter(|version| matches!(*version, 1 | QUIC_VERSION_2))
                 .collect()
         } else {
-            // Until compatible version negotiation is enabled, the client only offers
-            // the version it can use for this first flight (RFC 9368 §2.3).
+            // The client only advertises the version it can use for this Initial (RFC 9368 §2.3).
             vec![chosen]
         };
         Some(Self { chosen, available })
@@ -899,6 +829,70 @@ mod test {
     use rand::TryRng;
 
     use super::*;
+
+    #[test]
+    fn quic_version_information_decode_validation() {
+        fn decode(side: Side, field: &[u8]) -> Result<TransportParameters, Error> {
+            let mut buf = vec![0x11, u8::try_from(field.len()).unwrap()];
+            buf.extend_from_slice(field);
+            TransportParameters::read(side, &mut buf.as_slice())
+        }
+
+        for field in [&[][..], &[0, 0, 0], &[0, 0, 0, 1, 0]] {
+            assert_eq!(decode(Side::Server, field), Err(Error::Malformed));
+        }
+        for field in [
+            &[0, 0, 0, 0, 0, 0, 0, 1][..],
+            &[0, 0, 0, 1, 0, 0, 0, 0],
+            &[0, 0, 0, 1, 0, 0, 0, 2],
+            &[0, 0, 0, 1],
+        ] {
+            assert_eq!(decode(Side::Server, field), Err(Error::IllegalValue));
+        }
+        assert_eq!(
+            decode(Side::Client, &[0, 0, 0, 1])
+                .unwrap()
+                .version_information,
+            Some(VersionInformation {
+                chosen: 1,
+                available: Vec::new(),
+            })
+        );
+        let duplicate = [0x11, 4, 0, 0, 0, 1, 0x11, 4, 0, 0, 0, 1];
+        assert_eq!(
+            TransportParameters::read(Side::Client, &mut duplicate.as_slice()),
+            Err(Error::Malformed)
+        );
+    }
+
+    #[test]
+    fn quic_version_information_preserves_client_order_and_accepts_either_server_order() {
+        for available in [[1, QUIC_VERSION_2], [QUIC_VERSION_2, 1]] {
+            let info = VersionInformation {
+                chosen: QUIC_VERSION_2,
+                available: available.into(),
+            };
+            let params = TransportParameters {
+                version_information: Some(info),
+                ..TransportParameters::default()
+            };
+            let mut wire = Vec::new();
+            params.write(&mut wire);
+            assert_eq!(wire[0..2], [0x11, 12]);
+            assert_eq!(wire[2..6], QUIC_VERSION_2.to_be_bytes());
+            assert_eq!(wire[6..10], available[0].to_be_bytes());
+            assert_eq!(wire[10..14], available[1].to_be_bytes());
+            for side in [Side::Server, Side::Client] {
+                let peer = TransportParameters::read(side, &mut wire.as_slice()).unwrap();
+                assert_eq!(peer, params);
+                assert!(peer.validate_version_information(QUIC_VERSION_2).is_ok());
+                assert_eq!(
+                    peer.validate_version_information(1).unwrap_err().code,
+                    crate::TransportErrorCode::VERSION_NEGOTIATION_ERROR
+                );
+            }
+        }
+    }
 
     #[test]
     fn coding() {

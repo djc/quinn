@@ -820,11 +820,12 @@ async fn quic_incompatible_vn_rejects_original_early_data() {
         factory
             .endpoint_config
             .supported_versions(vec![crate::QUIC_VERSION_2]);
+        // A smaller window forces the new attempt to use the replacement server's flow limits.
         let mut transport = TransportConfig::default();
         transport.receive_window(8u32.into());
         let replacement_server = factory.endpoint_with_config(transport);
 
-        // Establish a v1 connection and receive a server flight with a resumption ticket.
+        // Both servers use the same name, so the client offers this v1 ticket on its first attempt.
         let (warm_client, warm_server) = join!(
             client
                 .connect(original_server.local_addr().unwrap(), "localhost")
@@ -882,7 +883,7 @@ async fn quic_incompatible_vn_rejects_original_early_data() {
         );
     })
     .await
-    .expect("the logical Connecting should complete after Version Negotiation and Retry");
+    .expect("the connection should authenticate after Version Negotiation and Retry");
 }
 
 #[test]
