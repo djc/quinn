@@ -1570,16 +1570,6 @@ impl Connection {
             }
         }
 
-        // Must be called before crypto/pto_count are clobbered
-        self.detect_lost_packets(now, space, true);
-
-        self.path.congestion.on_end_acks(
-            now,
-            self.path.in_flight.bytes,
-            self.app_limited,
-            self.spaces[space].largest_acked_packet,
-        );
-
         if new_largest && ack_eliciting_acked {
             let ack_delay = if space != SpaceId::Data {
                 Duration::from_micros(0)
@@ -1596,6 +1586,16 @@ impl Connection {
                     Some((space, self.spaces[space].next_packet_number));
             }
         }
+
+        // Must be called before crypto/pto_count are clobbered
+        self.detect_lost_packets(now, space, true);
+
+        self.path.congestion.on_end_acks(
+            now,
+            self.path.in_flight.bytes,
+            self.app_limited,
+            self.spaces[space].largest_acked_packet,
+        );
 
         if self.peer_completed_address_validation() {
             self.pto_count = 0;
