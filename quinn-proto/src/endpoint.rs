@@ -337,6 +337,7 @@ impl Endpoint {
         config: ClientConfig,
         remote: SocketAddr,
         server_name: &str,
+        mtu_constraint: Option<u16>,
     ) -> Result<(ConnectionHandle, Connection), ConnectError> {
         if self.cids_exhausted() {
             return Err(ConnectError::CidsExhausted);
@@ -386,6 +387,7 @@ impl Endpoint {
                 token_store: config.token_store,
                 server_name: server_name.into(),
             },
+            mtu_constraint,
         );
         Ok((ch, conn))
     }
@@ -712,6 +714,7 @@ impl Endpoint {
                 pref_addr_cid,
                 path_validated: remote_address_validated,
             },
+            mtu_constraint: None,
         };
 
         Ok(Accepting {
@@ -926,6 +929,7 @@ impl Endpoint {
         tls: Box<dyn crypto::Session>,
         transport_config: Arc<TransportConfig>,
         side_args: SideArgs,
+        mtu_constraint: Option<u16>,
     ) -> Connection {
         let mut rng_seed = [0; 32];
         self.rng.fill_bytes(&mut rng_seed);
@@ -948,6 +952,7 @@ impl Endpoint {
                 allow_mtud: self.allow_mtud,
                 rng_seed,
                 side_args,
+                mtu_constraint,
             },
         );
 

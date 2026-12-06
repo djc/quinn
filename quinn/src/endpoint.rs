@@ -254,7 +254,7 @@ impl Endpoint {
 
         let (ch, conn) = endpoint
             .inner
-            .connect(self.runtime.now(), config, addr, server_name)?;
+            .connect(self.runtime.now(), config, addr, server_name, None)?;
 
         let sender = endpoint.socket.create_sender();
         endpoint.stats.outgoing_handshakes += 1;

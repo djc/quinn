@@ -268,6 +268,7 @@ impl Connection {
             allow_mtud,
             rng_seed,
             side_args,
+            mtu_constraint,
         } = args;
         let pref_addr_cid = side_args.pref_addr_cid();
         let path_validated = side_args.path_validated();
@@ -294,7 +295,7 @@ impl Connection {
                 now,
                 if pref_addr_cid.is_some() { 2 } else { 1 },
             ),
-            path: PathData::new(remote, allow_mtud, None, 0, now, &config),
+            path: PathData::new(remote, allow_mtud, None, 0, now, &config, mtu_constraint),
             path_counter: 0,
             allow_mtud,
             local_ip,
@@ -3249,6 +3250,8 @@ impl Connection {
                 self.path_counter,
                 now,
                 &self.config,
+                // The interface serving the new path is not known here
+                None,
             )
         };
         new_path.challenge = Some(self.rng.random());
@@ -4058,6 +4061,11 @@ pub(crate) struct ConnectionArgs {
     pub(crate) allow_mtud: bool,
     pub(crate) rng_seed: [u8; 32],
     pub(crate) side_args: SideArgs,
+    /// Upper bound on the UDP payload size imposed by the local network interface, if known
+    ///
+    /// Applied in addition to the configured MTU discovery upper bound and the peer's
+    /// `max_udp_payload_size`, never in place of them.
+    pub(crate) mtu_constraint: Option<u16>,
 }
 
 /// Parameters to `Connection::new` specific to it being client-side or server-side
@@ -4357,6 +4365,7 @@ mod tests {
                     config.clone(),
                     "[::1]:4433".parse().unwrap(),
                     "localhost",
+                    None,
                 )
                 .unwrap();
             let keys = conn.crypto.initial_keys(conn.initial_dst_cid, Side::Server);

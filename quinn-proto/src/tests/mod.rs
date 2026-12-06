@@ -158,7 +158,13 @@ fn version_negotiate_client() {
         true,
     );
     let (_, mut client_ch) = client
-        .connect(Instant::now(), client_config(), server_addr, "localhost")
+        .connect(
+            Instant::now(),
+            client_config(),
+            server_addr,
+            "localhost",
+            None,
+        )
         .unwrap();
     let now = Instant::now();
     let mut buf = Vec::with_capacity(client.config().get_max_udp_payload_size() as usize);
@@ -5382,7 +5388,7 @@ fn application_close_in_initial_is_rejected() {
     let mut client = Endpoint::new(Arc::new(EndpointConfig::default()), None, true);
     let now = Instant::now();
     let (_, mut conn) = client
-        .connect(now, client_config(), server_addr, "localhost")
+        .connect(now, client_config(), server_addr, "localhost", None)
         .unwrap();
 
     // Grab the client's Initial packet so we can learn the connection IDs and version it chose.
