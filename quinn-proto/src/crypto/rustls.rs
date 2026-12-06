@@ -8,9 +8,10 @@ use ring::aead;
 pub use rustls::Error;
 use rustls::{
     self, CipherSuite, HandshakeKind, NamedGroup, ProtocolVersion,
-    client::danger::ServerCertVerifier,
+    client::{Resumption, danger::ServerCertVerifier},
     pki_types::{CertificateDer, PrivateKeyDer, ServerName},
     quic::{Connection, HeaderProtectionKey, KeyChange, PacketKey, Secrets, Suite, Version},
+    server::{NoServerSessionStorage, ProducesTickets},
 };
 #[cfg(feature = "platform-verifier")]
 use rustls_platform_verifier::BuilderVerifierExt;
@@ -22,6 +23,9 @@ use crate::{
     },
     transport_parameters::TransportParameters,
 };
+
+#[cfg(test)]
+mod tests;
 
 impl From<Side> for rustls::Side {
     fn from(s: Side) -> Self {
@@ -307,6 +311,7 @@ pub struct HandshakeData {
 /// calling `into_0rtt` on outgoing connections returns `Ok` or `Err`. It typically allows
 /// `into_0rtt` to proceed if it recognizes the server name, and defaults to an in-memory cache of
 /// 256 server names.
+/// QUIC v2 connections use a full TLS handshake with resumption and 0-RTT disabled.
 ///
 /// [root_certs]: crate::config::ClientConfig::with_root_certificates()
 /// [platform]: crate::config::ClientConfig::try_with_platform_verifier()
@@ -316,6 +321,17 @@ pub struct QuicClientConfig {
 }
 
 impl QuicClientConfig {
+    fn config_for_version(&self, version: Version) -> Arc<rustls::ClientConfig> {
+        if matches!(version, Version::V2) {
+            let mut config = self.inner.as_ref().clone();
+            config.resumption = Resumption::disabled();
+            config.enable_early_data = false;
+            Arc::new(config)
+        } else {
+            self.inner.clone()
+        }
+    }
+
     #[cfg(feature = "platform-verifier")]
     pub(crate) fn with_platform_verifier() -> Result<Self, Error> {
         // Keep in sync with `inner()` below
@@ -389,7 +405,7 @@ impl crypto::ClientConfig for QuicClientConfig {
             next_secrets: None,
             inner: Connection::Client(
                 rustls::quic::ClientConnection::new(
-                    self.inner.clone(),
+                    self.config_for_version(version),
                     version,
                     ServerName::try_from(server_name)
                         .map_err(|_| ConnectError::InvalidServerName(server_name.into()))?
@@ -458,6 +474,8 @@ impl std::error::Error for NoInitialCipherSuite {}
 ///   incoming 0-RTT data. QUIC prohibits `max_early_data_size` values other than 0 or `u32::MAX`.
 /// - The `rustls::ServerConfig` must have TLS 1.3 support enabled for conversion to succeed.
 ///
+/// QUIC v2 connections use a full TLS handshake with resumption and 0-RTT disabled.
+///
 /// [single]: crate::config::ServerConfig::with_single_cert()
 pub struct QuicServerConfig {
     inner: Arc<rustls::ServerConfig>,
@@ -465,6 +483,21 @@ pub struct QuicServerConfig {
 }
 
 impl QuicServerConfig {
+    fn config_for_version(&self, version: Version) -> Arc<rustls::ServerConfig> {
+        if matches!(version, Version::V2) {
+            // rustls 0.23.46 does not bind TLS tickets to a QUIC version.
+            let mut config = self.inner.as_ref().clone();
+            config.session_storage = Arc::new(NoServerSessionStorage {});
+            config.ticketer = Arc::new(DisabledTicketer);
+            config.send_tls13_tickets = 0;
+            config.max_tls13_tickets = 0;
+            config.max_early_data_size = 0;
+            Arc::new(config)
+        } else {
+            self.inner.clone()
+        }
+    }
+
     pub(crate) fn new(
         cert_chain: Vec<CertificateDer<'static>>,
         key: PrivateKeyDer<'static>,
@@ -544,8 +577,12 @@ impl crypto::ServerConfig for QuicServerConfig {
             got_handshake_data: false,
             next_secrets: None,
             inner: Connection::Server(
-                rustls::quic::ServerConnection::new(self.inner.clone(), version, to_vec(params))
-                    .unwrap(),
+                rustls::quic::ServerConnection::new(
+                    self.config_for_version(version),
+                    version,
+                    to_vec(params),
+                )
+                .unwrap(),
             ),
             suite: self.initial,
         })
@@ -584,6 +621,27 @@ impl crypto::ServerConfig for QuicServerConfig {
         let mut result = [0; 16];
         result.copy_from_slice(tag.as_ref());
         result
+    }
+}
+
+#[derive(Debug)]
+struct DisabledTicketer;
+
+impl ProducesTickets for DisabledTicketer {
+    fn enabled(&self) -> bool {
+        false
+    }
+
+    fn lifetime(&self) -> u32 {
+        0
+    }
+
+    fn encrypt(&self, _: &[u8]) -> Option<Vec<u8>> {
+        None
+    }
+
+    fn decrypt(&self, _: &[u8]) -> Option<Vec<u8>> {
+        None
     }
 }
 
