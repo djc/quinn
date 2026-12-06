@@ -3305,6 +3305,127 @@ fn repeated_request_response() {
     }
 }
 
+/// Ensures that freeing a single stream at the concurrency limit hands its
+/// stream credit back to the peer right away, instead of waiting for a
+/// larger batch of freed streams.
+#[test]
+fn stream_credit_advertised_after_single_stream_freed() {
+    let _guard = subscribe();
+    let server = ServerConfig {
+        transport: Arc::new(TransportConfig {
+            max_concurrent_bidi_streams: 8u32.into(),
+            ..TransportConfig::default()
+        }),
+        ..server_config()
+    };
+    let mut pair = Pair::new(Default::default(), server);
+    let (client_ch, server_ch) = pair.connect();
+    const REQUEST: &[u8] = b"hello";
+    const RESPONSE: &[u8] = b"world";
+
+    let mut streams = Vec::new();
+    for _ in 0..8 {
+        streams.push(pair.client_streams(client_ch).open(Dir::Bi).unwrap());
+    }
+    // All stream credit is used up, so no further stream can be opened
+    assert_eq!(pair.client_streams(client_ch).open(Dir::Bi), None);
+    pair.drive();
+
+    // Complete the first stream in both directions, then free it
+    let s = streams[0];
+    pair.client_send(client_ch, s).write(REQUEST).unwrap();
+    pair.client_send(client_ch, s).finish().unwrap();
+    pair.drive();
+
+    assert_eq!(pair.server_streams(server_ch).accept(Dir::Bi), Some(s));
+    let mut recv = pair.server_recv(server_ch, s);
+    let mut chunks = recv.read(false).unwrap();
+    assert_matches!(
+        chunks.next(usize::MAX),
+        Ok(Some(chunk)) if chunk.offset == 0 && chunk.bytes == REQUEST
+    );
+    assert_matches!(chunks.next(usize::MAX), Ok(None));
+    let _ = chunks.finalize();
+    pair.server_send(server_ch, s).write(RESPONSE).unwrap();
+    pair.server_send(server_ch, s).finish().unwrap();
+    pair.drive();
+
+    let mut recv = pair.client_recv(client_ch, s);
+    let mut chunks = recv.read(false).unwrap();
+    assert_matches!(
+        chunks.next(usize::MAX),
+        Ok(Some(chunk)) if chunk.offset == 0 && chunk.bytes == RESPONSE
+    );
+    assert_matches!(chunks.next(usize::MAX), Ok(None));
+    let _ = chunks.finalize();
+    pair.drive();
+
+    // The freed stream's credit must be advertised, so a ninth stream opens
+    assert!(pair.client_streams(client_ch).open(Dir::Bi).is_some());
+}
+
+/// Same credit problem, the other way round: the stream is freed before the
+/// peer ever tries to open a ninth stream, so no STREAMS_BLOCKED has been seen
+/// yet when the credit becomes available. Once the peer does report being
+/// blocked, the already-owed credit must go out right away.
+#[test]
+fn stream_credit_advertised_when_blocked_after_stream_freed() {
+    let _guard = subscribe();
+    let server = ServerConfig {
+        transport: Arc::new(TransportConfig {
+            max_concurrent_bidi_streams: 8u32.into(),
+            ..TransportConfig::default()
+        }),
+        ..server_config()
+    };
+    let mut pair = Pair::new(Default::default(), server);
+    let (client_ch, server_ch) = pair.connect();
+    const REQUEST: &[u8] = b"hello";
+    const RESPONSE: &[u8] = b"world";
+
+    let mut streams = Vec::new();
+    for _ in 0..8 {
+        streams.push(pair.client_streams(client_ch).open(Dir::Bi).unwrap());
+    }
+    pair.drive();
+
+    // Complete the first stream in both directions and free it, before the
+    // peer tries to open anything more
+    let s = streams[0];
+    pair.client_send(client_ch, s).write(REQUEST).unwrap();
+    pair.client_send(client_ch, s).finish().unwrap();
+    pair.drive();
+
+    assert_eq!(pair.server_streams(server_ch).accept(Dir::Bi), Some(s));
+    let mut recv = pair.server_recv(server_ch, s);
+    let mut chunks = recv.read(false).unwrap();
+    assert_matches!(
+        chunks.next(usize::MAX),
+        Ok(Some(chunk)) if chunk.offset == 0 && chunk.bytes == REQUEST
+    );
+    assert_matches!(chunks.next(usize::MAX), Ok(None));
+    let _ = chunks.finalize();
+    pair.server_send(server_ch, s).write(RESPONSE).unwrap();
+    pair.server_send(server_ch, s).finish().unwrap();
+    pair.drive();
+
+    let mut recv = pair.client_recv(client_ch, s);
+    let mut chunks = recv.read(false).unwrap();
+    assert_matches!(
+        chunks.next(usize::MAX),
+        Ok(Some(chunk)) if chunk.offset == 0 && chunk.bytes == RESPONSE
+    );
+    assert_matches!(chunks.next(usize::MAX), Ok(None));
+    let _ = chunks.finalize();
+    pair.drive();
+
+    // The ninth stream cannot open until the server advertises the freed credit
+    assert_eq!(pair.client_streams(client_ch).open(Dir::Bi), None);
+    pair.drive();
+    // Reporting blocked must flush the credit that was already owed
+    assert!(pair.client_streams(client_ch).open(Dir::Bi).is_some());
+}
+
 /// Ensures that the client sends an anti-deadlock probe after an incomplete server's first flight
 #[test]
 fn handshake_anti_deadlock_probe() {

@@ -3044,6 +3044,12 @@ impl Connection {
                         "peer claims to be blocked opening more than {} {} streams",
                         limit, dir
                     );
+                    self.streams.received_streams_blocked(dir);
+                    // If credit from an earlier freed stream is already owed, advertise it
+                    // now instead of waiting for the next free or ACK to trigger a queue
+                    // attempt.
+                    let pending = &mut self.spaces[SpaceId::Data].pending;
+                    self.streams.queue_max_stream_id(pending);
                 }
                 Frame::StopSending(frame::StopSending { id, error_code }) => {
                     if id.initiator() != self.side.side() {

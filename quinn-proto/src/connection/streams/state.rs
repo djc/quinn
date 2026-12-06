@@ -139,6 +139,12 @@ pub struct StreamsState {
     receive_window_shrink_debt: u64,
     /// Whether the locally-initiated stream limit has been hit, per direction
     pub(super) streams_blocked: [bool; 2],
+    /// Whether the peer has reported being blocked opening streams, per direction
+    ///
+    /// Set when a `STREAMS_BLOCKED` frame arrives. A peer that is blocked is waiting on
+    /// `MAX_STREAMS` credit, so the next freed stream is advertised right away instead of
+    /// waiting for enough credit to accumulate for a batched update.
+    peer_streams_blocked: [bool; 2],
     /// Value of `max_data` for which a `DATA_BLOCKED` frame was most recently queued
     ///
     /// A new frame is only queued once the peer has raised the limit.
@@ -188,6 +194,7 @@ impl StreamsState {
             initial_max_stream_data_bidi_remote: 0u32.into(),
             receive_window_shrink_debt: 0,
             streams_blocked: [false, false],
+            peer_streams_blocked: [false, false],
             data_blocked_limit: None,
         }
     }
@@ -861,13 +868,32 @@ impl StreamsState {
         for dir in Dir::iter() {
             let diff = self.max_remote[dir as usize] - self.sent_max_remote[dir as usize];
             // To reduce traffic, only announce updates if at least 1/8 of the flow control window
-            // has been consumed.
-            if diff > self.max_concurrent_remote_count[dir as usize] / 8 {
+            // has been consumed. If the peer has told us it's blocked waiting for credit, though,
+            // even a single freed stream is worth announcing right away.
+            if diff > self.max_concurrent_remote_count[dir as usize] / 8
+                || (diff > 0 && self.peer_streams_blocked[dir as usize])
+            {
                 pending.max_stream_id[dir as usize] = true;
+                self.peer_streams_blocked[dir as usize] = false;
                 queued = true;
             }
         }
         queued
+    }
+
+    /// Record that the peer is blocked opening streams of `dir`
+    pub(crate) fn received_streams_blocked(&mut self, dir: Dir) {
+        self.peer_streams_blocked[dir as usize] = true;
+    }
+
+    /// Whether the application has tried to open a stream while at the limit
+    ///
+    /// Set by `open()` when it has to refuse a stream. The `STREAMS_BLOCKED`
+    /// frame this advertises is only written out during packet assembly, so the
+    /// transmit path needs to know about it or an otherwise idle connection
+    /// would never send it.
+    pub(crate) fn is_streams_blocked(&self) -> bool {
+        self.streams_blocked.into_iter().any(|x| x)
     }
 
     /// Check for errors entailed by the peer's use of `id` as a send stream
