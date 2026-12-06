@@ -508,6 +508,73 @@ fn assert_incoming_token_validation(pair: &mut Pair, validated: bool) {
 }
 
 #[test]
+fn quic_v2_handshake_recovers_from_initial_loss_and_reordering() {
+    let _guard = subscribe();
+    let mut endpoint_config = EndpointConfig::default();
+    endpoint_config.supported_versions(vec![1, QUIC_VERSION_2]);
+    let mut client_config = client_config();
+    client_config.version(QUIC_VERSION_2);
+    let mut pair = Pair::new(Arc::new(endpoint_config), server_config());
+
+    let client = pair.begin_connect(client_config);
+    pair.drive_client();
+    let (_, _, first) = pair.server.inbound.pop_front().unwrap();
+    let decode = |packet| {
+        PartialDecode::new(
+            packet,
+            &FixedLengthConnectionIdParser::new(0),
+            &[QUIC_VERSION_2],
+            true,
+        )
+        .unwrap()
+    };
+    let (first, _) = decode(first);
+    let first = first.initial_header().unwrap();
+
+    // Drop the first datagram and allow PTO to retransmit the Initial.
+    pair.time = pair.client.next_wakeup().unwrap();
+    pair.drive_client();
+    let (repeat, _) = decode(pair.server.inbound[0].2.clone());
+    let repeat = repeat.initial_header().unwrap();
+    assert_eq!(repeat.version, QUIC_VERSION_2);
+    assert_eq!(repeat.dst_cid, first.dst_cid);
+    assert_eq!(repeat.src_cid, first.src_cid);
+
+    pair.drive_server();
+    let (time, ecn, flight) = pair.client.inbound.pop_front().unwrap();
+    let (initial, remaining) = decode(flight);
+    assert_eq!(initial.version(), Some(QUIC_VERSION_2));
+    assert!(initial.is_initial());
+    let handshake = remaining.expect("server coalesces Initial and Handshake");
+    let (decoded, _) = decode(handshake.clone());
+    assert_eq!(decoded.space(), Some(packet::SpaceId::Handshake));
+
+    // Put Handshake before Initial and let recovery repair the lost flight.
+    pair.client.inbound.push_front((time, ecn, handshake));
+    pair.client.drive_incoming(time, pair.server.addr);
+    pair.client.drive_outgoing(time);
+    assert!(pair.client_conn_mut(client).is_handshaking());
+    pair.client
+        .inbound
+        .push_front((time, ecn, initial.data().into()));
+
+    assert!(!pair.drive_bounded());
+    let server = pair.server.assert_accept();
+    pair.finish_connect(client, server);
+    assert_eq!(
+        pair.client_conn_mut(client)
+            .crypto_session()
+            .transport_parameters()
+            .unwrap()
+            .unwrap()
+            .version_information
+            .unwrap()
+            .chosen,
+        QUIC_VERSION_2,
+    );
+}
+
+#[test]
 fn use_token_then_retry() {
     let _guard = subscribe();
     let mut pair = Pair::default();
