@@ -112,7 +112,7 @@ impl Endpoint {
             }
             RetryVersion(now, version) => {
                 let retry = self.retry_version(now, ch, version).map(Box::new);
-                return Some(ConnectionEvent(ConnectionEventInner::VersionNegotiated(
+                return Some(ConnectionEvent(ConnectionEventInner::ReplaceHandshake(
                     now, retry,
                 )));
             }

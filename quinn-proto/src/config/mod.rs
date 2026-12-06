@@ -123,6 +123,9 @@ impl EndpointConfig {
     /// QUIC version 2 requires explicitly including [`QUIC_VERSION_2`](crate::QUIC_VERSION_2)
     /// in this list. Include version 1 to continue accepting it and to allow clients to use
     /// their default Initial version.
+    ///
+    /// The order sets the client's preference between versions 1 and 2 when retrying after
+    /// a Version Negotiation packet. [`ClientConfig::version`] selects the first Initial's version.
     pub fn supported_versions(&mut self, supported_versions: Vec<u32>) -> &mut Self {
         self.supported_versions = supported_versions;
         self

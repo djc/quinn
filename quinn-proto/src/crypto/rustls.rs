@@ -298,40 +298,24 @@ pub struct HandshakeData {
 
 /// A QUIC-compatible TLS client configuration
 ///
-/// Quinn implicitly constructs a `QuicClientConfig` with reasonable defaults within
-/// [`ClientConfig::with_root_certificates()`][root_certs] and [`ClientConfig::try_with_platform_verifier()`][platform].
+/// Quinn constructs a `QuicClientConfig` in [`ClientConfig::with_root_certificates()`][root_certs]
+/// and in `ClientConfig::try_with_platform_verifier()` with the `platform-verifier` feature.
 /// Alternatively, `QuicClientConfig`'s [`TryFrom`] implementation can be used to wrap around a
-/// custom [`rustls::ClientConfig`], in which case care should be taken around certain points:
+/// custom [`rustls::ClientConfig`] with TLS 1.3 enabled.
 ///
-/// - If `enable_early_data` is not set to true, then sending 0-RTT data will not be possible on
-///   outgoing connections.
-/// - The [`rustls::ClientConfig`] must have TLS 1.3 support enabled for conversion to succeed.
+/// On QUIC v1, sending 0-RTT data requires enabling `enable_early_data` and having a cached TLS
+/// session for the server. The `resumption` field controls the session cache, which defaults to an
+/// in-memory cache for up to 256 server names.
 ///
-/// The object in the `resumption` field of the inner [`rustls::ClientConfig`] determines whether
-/// calling `into_0rtt` on outgoing connections returns `Ok` or `Err`. It typically allows
-/// `into_0rtt` to proceed if it recognizes the server name, and defaults to an in-memory cache of
-/// 256 server names.
-/// QUIC v2 connections use a full TLS handshake with resumption and 0-RTT disabled.
+/// The rustls adapter uses a full TLS handshake for QUIC v2, with resumption and 0-RTT disabled.
 ///
 /// [root_certs]: crate::config::ClientConfig::with_root_certificates()
-/// [platform]: crate::config::ClientConfig::try_with_platform_verifier()
 pub struct QuicClientConfig {
     pub(crate) inner: Arc<rustls::ClientConfig>,
     initial: Suite,
 }
 
 impl QuicClientConfig {
-    fn config_for_version(&self, version: Version) -> Arc<rustls::ClientConfig> {
-        if matches!(version, Version::V2) {
-            let mut config = self.inner.as_ref().clone();
-            config.resumption = Resumption::disabled();
-            config.enable_early_data = false;
-            Arc::new(config)
-        } else {
-            self.inner.clone()
-        }
-    }
-
     #[cfg(feature = "platform-verifier")]
     pub(crate) fn with_platform_verifier() -> Result<Self, Error> {
         // Keep in sync with `inner()` below
@@ -388,6 +372,17 @@ impl QuicClientConfig {
 
         config.enable_early_data = true;
         config
+    }
+
+    fn config_for_version(&self, version: Version) -> Arc<rustls::ClientConfig> {
+        if !matches!(version, Version::V2) {
+            return self.inner.clone();
+        }
+
+        let mut config = self.inner.as_ref().clone();
+        config.resumption = Resumption::disabled();
+        config.enable_early_data = false;
+        Arc::new(config)
     }
 }
 
@@ -467,14 +462,14 @@ impl std::error::Error for NoInitialCipherSuite {}
 ///
 /// Quinn implicitly constructs a `QuicServerConfig` with reasonable defaults within
 /// [`ServerConfig::with_single_cert()`][single]. Alternatively, `QuicServerConfig`'s [`TryFrom`]
-/// implementation or `with_initial` method can be used to wrap around a custom
-/// [`rustls::ServerConfig`], in which case care should be taken around certain points:
+/// implementation or [`Self::with_initial`] can wrap a custom [`rustls::ServerConfig`] with
+/// TLS 1.3 enabled.
 ///
-/// - If `max_early_data_size` is not set to `u32::MAX`, the server will not be able to accept
-///   incoming 0-RTT data. QUIC prohibits `max_early_data_size` values other than 0 or `u32::MAX`.
-/// - The `rustls::ServerConfig` must have TLS 1.3 support enabled for conversion to succeed.
+/// On QUIC v1, accepting 0-RTT data requires setting `max_early_data_size` to `u32::MAX`.
+/// QUIC allows 0 or `u32::MAX` for this field.
 ///
-/// QUIC v2 connections use a full TLS handshake with resumption and 0-RTT disabled.
+/// The rustls adapter uses a full TLS handshake for QUIC v2, with resumption, 0-RTT, and TLS
+/// session ticket issuance disabled.
 ///
 /// [single]: crate::config::ServerConfig::with_single_cert()
 pub struct QuicServerConfig {
@@ -483,21 +478,6 @@ pub struct QuicServerConfig {
 }
 
 impl QuicServerConfig {
-    fn config_for_version(&self, version: Version) -> Arc<rustls::ServerConfig> {
-        if matches!(version, Version::V2) {
-            // rustls 0.23.46 does not bind TLS tickets to a QUIC version.
-            let mut config = self.inner.as_ref().clone();
-            // A disabled store and ticketer also prevent issuance if a peer requests tickets.
-            config.session_storage = Arc::new(NoServerSessionStorage {});
-            config.ticketer = Arc::new(DisabledTicketer);
-            config.send_tls13_tickets = 0;
-            config.max_early_data_size = 0;
-            Arc::new(config)
-        } else {
-            self.inner.clone()
-        }
-    }
-
     pub(crate) fn new(
         cert_chain: Vec<CertificateDer<'static>>,
         key: PrivateKeyDer<'static>,
@@ -511,7 +491,7 @@ impl QuicServerConfig {
         })
     }
 
-    /// Initialize a QUIC-compatible TLS client configuration with a separate initial cipher suite
+    /// Initialize a QUIC-compatible TLS server configuration with a separate initial cipher suite
     ///
     /// This is useful if you want to avoid the initial cipher suite for traffic encryption.
     pub fn with_initial(
@@ -541,6 +521,20 @@ impl QuicServerConfig {
 
         inner.max_early_data_size = u32::MAX;
         Ok(inner)
+    }
+
+    fn config_for_version(&self, version: Version) -> Arc<rustls::ServerConfig> {
+        if !matches!(version, Version::V2) {
+            return self.inner.clone();
+        }
+
+        // rustls tickets are not bound to a QUIC version. Disable both resumption paths.
+        let mut config = self.inner.as_ref().clone();
+        config.session_storage = Arc::new(NoServerSessionStorage {});
+        config.ticketer = Arc::new(DisabledTicketer);
+        config.send_tls13_tickets = 0;
+        config.max_early_data_size = 0;
+        Arc::new(config)
     }
 }
 

@@ -4,7 +4,7 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 use thiserror::Error;
 
 use crate::{
-    ConnectionId,
+    ConnectionId, QUIC_VERSION_2,
     coding::{self, BufExt, BufMutExt},
     crypto,
 };
@@ -840,16 +840,6 @@ pub(crate) enum LongHeaderType {
 }
 
 impl LongHeaderType {
-    /// Long header types in wire order (RFC 9000 section 17.2, RFC 9369 section 3.2).
-    fn wire_order(version: u32) -> &'static [Self; 4] {
-        use {LongHeaderType::*, LongType::*};
-        if version == crate::QUIC_VERSION_2 {
-            &[Retry, Initial, Standard(ZeroRtt), Standard(Handshake)]
-        } else {
-            &[Initial, Standard(ZeroRtt), Standard(Handshake), Retry]
-        }
-    }
-
     fn from_byte(byte: u8, version: u32) -> Self {
         debug_assert_ne!(byte & LONG_HEADER_FORM, 0);
         Self::wire_order(version)[usize::from((byte >> 4) & 3)]
@@ -861,6 +851,16 @@ impl LongHeaderType {
             .position(|ty| *ty == self)
             .expect("all four long header types are represented") as u8;
         LONG_HEADER_FORM | FIXED_BIT | (bits << 4)
+    }
+
+    /// Long header types in wire order (RFC 9000 section 17.2, RFC 9369 section 3.2).
+    fn wire_order(version: u32) -> &'static [Self; 4] {
+        use {LongHeaderType::*, LongType::*};
+        if version == QUIC_VERSION_2 {
+            &[Retry, Initial, Standard(ZeroRtt), Standard(Handshake)]
+        } else {
+            &[Initial, Standard(ZeroRtt), Standard(Handshake), Retry]
+        }
     }
 }
 
@@ -933,7 +933,7 @@ mod tests {
         for (version, order) in [
             (1, [Initial, Standard(ZeroRtt), Standard(Handshake), Retry]),
             (
-                crate::QUIC_VERSION_2,
+                QUIC_VERSION_2,
                 [Retry, Initial, Standard(ZeroRtt), Standard(Handshake)],
             ),
         ] {

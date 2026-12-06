@@ -135,6 +135,7 @@ impl State {
             .iter()
             .position(|(stored_version, _)| *stored_version == version)?;
 
+        // Update recency only for a hit. The position came from the same queue above.
         let entry = self.lru.get_mut(slab_key);
         let (_, token) = entry.tokens.remove(position).unwrap();
 

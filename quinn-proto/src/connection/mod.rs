@@ -1231,7 +1231,7 @@ impl Connection {
                     self.reset_cid_retirement();
                 }
             }
-            VersionNegotiated(now, result) => {
+            ReplaceHandshake(now, result) => {
                 self.version_retry_pending = false;
                 if !self.state.is_handshake() {
                     return;
@@ -2462,10 +2462,10 @@ impl Connection {
             return Ok(());
         }
 
-        let Some(version) = self
-            .preferred_version(offered)
-            .filter(|_| matches!(self.version, 1 | QUIC_VERSION_2))
-        else {
+        if !matches!(self.version, 1 | QUIC_VERSION_2) {
+            return Err(ConnectionError::VersionMismatch);
+        }
+        let Some(version) = self.preferred_version(offered) else {
             return Err(ConnectionError::VersionMismatch);
         };
         self.version_retry_pending = true;

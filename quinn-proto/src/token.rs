@@ -77,6 +77,9 @@ impl TokenLog for NoneTokenLog {
 
 /// Responsible for storing validation tokens received from servers and retrieving them for use in
 /// subsequent connections
+///
+/// To support additional QUIC versions, implement both versioned methods and use the server
+/// name and version as the key. A token must only be returned once across both retrieval methods.
 pub trait TokenStore: Send + Sync {
     /// Potentially store a QUIC version 1 token for later one-time use
     ///
@@ -93,7 +96,8 @@ pub trait TokenStore: Send + Sync {
 
     /// Potentially store a token for later one-time use with the given server name and version
     ///
-    /// By default, QUIC version 1 tokens are passed to [`Self::insert`].
+    /// The default implementation passes QUIC version 1 tokens to [`Self::insert`] and
+    /// discards tokens for other versions.
     fn insert_for_version(&self, server_name: &str, version: u32, token: Bytes) {
         if version == 1 {
             self.insert(server_name, token);
@@ -103,8 +107,8 @@ pub trait TokenStore: Send + Sync {
     /// Try to find and take a token stored with the given server name and version
     ///
     /// Implementations must only return tokens stored for the requested version and must never
-    /// return the same token twice. By default, only QUIC version 1 can retrieve tokens, through
-    /// [`Self::take`].
+    /// return the same token twice. The default implementation calls [`Self::take`] for
+    /// QUIC version 1 and returns `None` for other versions.
     fn take_for_version(&self, server_name: &str, version: u32) -> Option<Bytes> {
         if version == 1 {
             self.take(server_name)

@@ -17,8 +17,8 @@ pub(crate) enum ConnectionEventInner {
     Datagram(DatagramConnectionEvent),
     /// New connection identifiers have been issued for the Connection
     NewIdentifiers(Vec<IssuedCid>, Instant),
-    /// A fresh client handshake after incompatible Version Negotiation
-    VersionNegotiated(Instant, Result<Box<Connection>, ConnectError>),
+    /// Replace the client handshake after receiving a Version Negotiation packet
+    ReplaceHandshake(Instant, Result<Box<Connection>, ConnectError>),
 }
 
 /// Variant of [`ConnectionEventInner`].
