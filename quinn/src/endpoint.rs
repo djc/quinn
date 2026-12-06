@@ -246,15 +246,29 @@ impl Endpoint {
         if addr.is_ipv6() && !endpoint.ipv6 {
             return Err(ConnectError::InvalidRemoteAddress(addr));
         }
+        #[cfg(interface_mtu)]
+        let mtu_constraint = mtu::interface_and_mtu(addr.ip()).ok().map(|(_, mtu)| {
+            // An IP header (20 bytes, or 40 for IPv6) and a UDP header (8 bytes) are not
+            // available to the payload
+            let overhead = if addr.is_ipv6() { 48 } else { 28 };
+            mtu.saturating_sub(overhead).min(u16::MAX as usize) as u16
+        });
+        #[cfg(not(interface_mtu))]
+        let mtu_constraint = None;
+
         let addr = if endpoint.ipv6 {
             SocketAddr::V6(ensure_ipv6(addr))
         } else {
             addr
         };
 
-        let (ch, conn) = endpoint
-            .inner
-            .connect(self.runtime.now(), config, addr, server_name, None)?;
+        let (ch, conn) = endpoint.inner.connect(
+            self.runtime.now(),
+            config,
+            addr,
+            server_name,
+            mtu_constraint,
+        )?;
 
         let sender = endpoint.socket.create_sender();
         endpoint.stats.outgoing_handshakes += 1;

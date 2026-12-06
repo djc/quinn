@@ -68,6 +68,10 @@ udp = { package = "quinn-udp", path = "../quinn-udp", version = "0.6", default-f
 [target.'cfg(not(all(target_family = "wasm", target_os = "unknown")))'.dependencies]
 socket2 = { workspace = true }
 
+# No `mtu` release supports illumos
+[target.'cfg(all(not(all(target_family = "wasm", target_os = "unknown")), not(target_os = "illumos")))'.dependencies]
+mtu = { workspace = true }
+
 [target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
 web-time = { workspace = true }
 
