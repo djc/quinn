@@ -496,7 +496,12 @@ impl From<StoppedError> for io::Error {
     }
 }
 
-#[cfg(all(test, any(feature = "rustls-aws-lc-rs", feature = "rustls-ring")))]
+#[cfg(all(
+    test,
+    feature = "rustls",
+    any(feature = "ring", feature = "aws-lc-rs"),
+    feature = "runtime-tokio",
+))]
 mod tests {
     use std::{
         net::UdpSocket,
@@ -507,7 +512,9 @@ mod tests {
     };
 
     use super::*;
-    use crate::{ClientConfig, Connection, Endpoint, EndpointConfig, ServerConfig};
+    use crate::{
+        ClientConfig, Connection, Endpoint, EndpointConfig, ServerConfig, tests::test_provider,
+    };
 
     #[tokio::test]
     async fn cancelled_stopped_does_not_retain_notifications() {
@@ -621,7 +628,9 @@ mod tests {
     async fn pair() -> (Endpoint, Connection, Connection) {
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let key = rustls::pki_types::PrivateKeyDer::Pkcs8(cert.signing_key.serialize_der().into());
-        let server = ServerConfig::with_single_cert(vec![cert.cert.der().clone()], key).unwrap();
+        let server =
+            ServerConfig::with_single_cert(vec![cert.cert.der().clone()], key, test_provider())
+                .unwrap();
         let mut roots = rustls::RootCertStore::empty();
         roots.add(cert.cert.der().clone()).unwrap();
         let endpoint = Endpoint::new(
@@ -632,7 +641,7 @@ mod tests {
         )
         .unwrap();
         endpoint.set_default_client_config(
-            ClientConfig::with_root_certificates(Arc::new(roots)).unwrap(),
+            ClientConfig::with_root_certificates(Arc::new(roots), test_provider()).unwrap(),
         );
         let (client, server) = tokio::join!(
             endpoint

@@ -11,6 +11,7 @@ categories.workspace = true
 [dependencies]
 anyhow.workspace = true
 bytes = { workspace = true }
-quinn = { version = "0.12.0", path = "../../quinn" }
+quinn = { version = "0.12.0", path = "../../quinn", features = ["platform-verifier", "rustls"] }
 rcgen.workspace = true
 rustls.workspace = true
+rustls-aws-lc-rs.workspace = true

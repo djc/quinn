@@ -13,13 +13,15 @@ use std::{
 use assert_matches::assert_matches;
 use bytes::BytesMut;
 use rustls::{
-    KeyLogFile,
     client::WebPkiServerVerifier,
+    crypto::CryptoProvider,
+    enums::ApplicationProtocol,
     pki_types::{CertificateDer, PrivateKeyDer},
 };
+use rustls_util::KeyLogFile;
 use tracing::{info_span, trace};
 
-use super::crypto::rustls::{QuicClientConfig, QuicServerConfig, configured_provider};
+use super::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use super::*;
 use crate::{Accepting, Duration, Instant};
 
@@ -663,9 +665,9 @@ fn server_crypto_inner(
         )
     });
 
-    let mut config = QuicServerConfig::inner(vec![cert], key).unwrap();
+    let mut config = QuicServerConfig::inner(vec![cert], key, test_handshake_provider()).unwrap();
     if let Some(alpn) = alpn {
-        config.alpn_protocols = alpn;
+        config.alpn_protocols = alpn.into_iter().map(ApplicationProtocol::from).collect();
     }
 
     config.try_into().unwrap()
@@ -684,37 +686,60 @@ pub(super) fn client_config_with_deterministic_pns() -> ClientConfig {
 }
 
 pub(super) fn client_config_with_certs(certs: Vec<CertificateDer<'static>>) -> ClientConfig {
-    ClientConfig::new(Arc::new(client_crypto_inner(Some(certs), None)))
+    ClientConfig::new(Arc::new(client_crypto_inner(
+        Some(certs),
+        None,
+        test_handshake_provider(),
+    )))
 }
 
 pub(super) fn client_crypto() -> QuicClientConfig {
-    client_crypto_inner(None, None)
+    client_crypto_inner(None, None, test_handshake_provider())
 }
 
 pub(super) fn client_crypto_with_alpn(protocols: Vec<Vec<u8>>) -> QuicClientConfig {
-    client_crypto_inner(None, Some(protocols))
+    client_crypto_with_alpn_and_provider(protocols, test_handshake_provider())
+}
+
+pub(super) fn client_crypto_with_alpn_and_provider(
+    protocols: Vec<Vec<u8>>,
+    provider: Arc<CryptoProvider>,
+) -> QuicClientConfig {
+    client_crypto_inner(None, Some(protocols), provider)
 }
 
 fn client_crypto_inner(
     certs: Option<Vec<CertificateDer<'static>>>,
     alpn: Option<Vec<Vec<u8>>>,
+    provider: Arc<CryptoProvider>,
 ) -> QuicClientConfig {
     let mut roots = RootCertStore::empty();
     for cert in certs.unwrap_or_else(|| vec![CERTIFIED_KEY.cert.der().clone()]) {
         roots.add(cert).unwrap();
     }
 
-    let mut inner = QuicClientConfig::inner(
-        WebPkiServerVerifier::builder_with_provider(Arc::new(roots), configured_provider())
-            .build()
-            .unwrap(),
-    );
+    let verifier = WebPkiServerVerifier::builder(Arc::new(roots), &provider)
+        .build()
+        .unwrap();
+    let mut inner = QuicClientConfig::inner(Arc::new(verifier), provider).unwrap();
     inner.key_log = Arc::new(KeyLogFile::new());
     if let Some(alpn) = alpn {
-        inner.alpn_protocols = alpn;
+        inner.alpn_protocols = alpn.into_iter().map(ApplicationProtocol::from).collect();
     }
 
     inner.try_into().unwrap()
+}
+
+fn test_handshake_provider() -> Arc<CryptoProvider> {
+    #[cfg(feature = "aws-lc-rs-fips")]
+    let group = rustls_aws_lc_rs::kx_group::SECP256R1;
+    #[cfg(not(feature = "aws-lc-rs-fips"))]
+    let group = rustls_aws_lc_rs::kx_group::X25519;
+
+    Arc::new(CryptoProvider {
+        kx_groups: vec![group].into(),
+        ..rustls_aws_lc_rs::DEFAULT_PROVIDER
+    })
 }
 
 pub(super) fn min_opt<T: Ord>(x: Option<T>, y: Option<T>) -> Option<T> {
