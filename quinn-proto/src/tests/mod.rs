@@ -4968,3 +4968,86 @@ fn preferred_address() {
     let mut pair = Pair::new(Arc::new(EndpointConfig::default()), server_config);
     pair.connect();
 }
+
+/// Stream data that the application hasn't read doesn't keep the buffers it was received in alive
+///
+/// With receive batching, a datagram is a slice of a buffer shared by up to 64 datagrams. Holding
+/// on to that slice would make each frame below hold up to 64 KiB.
+#[test]
+fn unread_stream_data_does_not_hold_receive_buffers() {
+    let _guard = subscribe();
+    let held = [true, false].map(receive_buffers_held_by_unread_stream);
+    assert!(
+        held.iter().all(|&held| held <= 2 * UNREAD_STREAM_DATA),
+        "receive buffers held for {UNREAD_STREAM_DATA} bytes of unread stream data, \
+         read in order and out of order: {held:?}"
+    );
+}
+
+const UNREAD_STREAM_DATA: usize = 16 * 1024;
+
+/// Size of the receive buffers that the server holds on to once the client has sent
+/// `UNREAD_STREAM_DATA` bytes on a stream that the server application doesn't read
+///
+/// The data is sent 1000 bytes at a time, each time along with 60 kB on another stream, which the
+/// server application reads right away.
+fn receive_buffers_held_by_unread_stream(ordered: bool) -> usize {
+    let mut pair = Pair::default();
+    let (client_ch, server_ch) = pair.connect();
+    pair.client_batches = Some(Vec::new());
+    let unread = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    let read = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    let data = vec![0xab; 60_000];
+    let (mut sent, mut read_sent, mut read_len) = (0, 0, 0);
+    while sent < UNREAD_STREAM_DATA {
+        let len = 1000.min(UNREAD_STREAM_DATA - sent);
+        let written = pair.client_send(client_ch, unread).write(&data[..len]);
+        assert_eq!(written.unwrap(), len);
+        let mut filled = 0;
+        while filled < data.len() {
+            filled += pair
+                .client_send(client_ch, read)
+                .write(&data[filled..])
+                .unwrap();
+        }
+        pair.drive();
+        if sent == 0 {
+            assert_eq!(
+                pair.server_streams(server_ch).accept(Dir::Uni),
+                Some(unread)
+            );
+            assert_eq!(pair.server_streams(server_ch).accept(Dir::Uni), Some(read));
+            // Sets the stream's mode without reading anything
+            let mut recv = pair.server_recv(server_ch, unread);
+            let _ = recv.read(ordered).unwrap().finalize();
+        }
+        sent += len;
+        read_sent += data.len();
+        let mut recv = pair.server_recv(server_ch, read);
+        let mut chunks = recv.read(true).unwrap();
+        while let Ok(Some(chunk)) = chunks.next(usize::MAX) {
+            read_len += chunk.bytes.len();
+        }
+        let _ = chunks.finalize();
+        assert_eq!(read_len, read_sent);
+    }
+
+    let batches = pair.client_batches.take().unwrap();
+    let held = || -> usize {
+        let held = batches.iter().filter(|(batch, _)| !batch.is_unique());
+        held.map(|(_, size)| size).sum()
+    };
+    let held_unread = held();
+
+    // Reading the data releases what it held
+    let mut recv = pair.server_recv(server_ch, unread);
+    let mut chunks = recv.read(ordered).unwrap();
+    let mut unread_len = 0;
+    while let Ok(Some(chunk)) = chunks.next(usize::MAX) {
+        unread_len += chunk.bytes.len();
+    }
+    let _ = chunks.finalize();
+    assert_eq!(unread_len, UNREAD_STREAM_DATA);
+    assert_eq!(held(), 0);
+    held_unread
+}
