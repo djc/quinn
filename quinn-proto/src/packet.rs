@@ -890,9 +890,7 @@ pub(crate) enum SpaceId {
 }
 
 impl SpaceId {
-    pub(crate) fn iter() -> impl Iterator<Item = Self> {
-        [Self::Initial, Self::Handshake, Self::Data].iter().cloned()
-    }
+    pub(crate) const VALUES: [Self; 3] = [Self::Initial, Self::Handshake, Self::Data];
 }
 
 #[cfg(test)]
