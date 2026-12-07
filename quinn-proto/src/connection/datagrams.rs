@@ -149,7 +149,11 @@ impl DatagramState {
             self.recv();
         }
 
-        self.incoming.push_back(datagram);
+        // A copy of its own: the received datagram is a slice of a receive buffer, which can be
+        // much larger
+        self.incoming.push_back(Datagram {
+            data: Bytes::copy_from_slice(&datagram.data),
+        });
         Ok(was_empty)
     }
 

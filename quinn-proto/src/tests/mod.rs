@@ -5051,3 +5051,76 @@ fn receive_buffers_held_by_unread_stream(ordered: bool) -> usize {
     assert_eq!(held(), 0);
     held_unread
 }
+
+/// Datagrams that the application hasn't read don't keep the buffers they were received in alive
+///
+/// With receive batching, a datagram is a slice of a buffer shared by up to 64 datagrams. Queueing
+/// that slice would make each datagram below hold up to 64 KiB.
+#[test]
+fn unread_datagrams_do_not_hold_receive_buffers() {
+    let _guard = subscribe();
+    let held = [1, 1000].map(receive_buffers_held_by_unread_datagrams);
+    assert!(
+        held == [0, 0],
+        "receive buffers held for {UNREAD_DATAGRAMS} unread datagrams of 1 and of 1000 bytes: \
+         {held:?}"
+    );
+}
+
+const UNREAD_DATAGRAMS: usize = 16;
+
+/// Size of the receive buffers that the server holds on to once the client has sent
+/// `UNREAD_DATAGRAMS` datagrams of `len` bytes, which the server application doesn't read
+///
+/// Each datagram is sent along with 60 kB on a stream, which the server application reads right
+/// away.
+fn receive_buffers_held_by_unread_datagrams(len: usize) -> usize {
+    let mut pair = Pair::default();
+    let (client_ch, server_ch) = pair.connect();
+    pair.client_batches = Some(Vec::new());
+    let read = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    let data = vec![0xab; 60_000];
+    let mut read_len = 0;
+    for round in 0..UNREAD_DATAGRAMS {
+        let datagram = Bytes::copy_from_slice(&data[..len]);
+        pair.client_datagrams(client_ch)
+            .send(datagram, false)
+            .unwrap();
+        let mut filled = 0;
+        while filled < data.len() {
+            filled += pair
+                .client_send(client_ch, read)
+                .write(&data[filled..])
+                .unwrap();
+        }
+        pair.drive();
+        if round == 0 {
+            assert_eq!(pair.server_streams(server_ch).accept(Dir::Uni), Some(read));
+        }
+        let mut recv = pair.server_recv(server_ch, read);
+        let mut chunks = recv.read(true).unwrap();
+        while let Ok(Some(chunk)) = chunks.next(usize::MAX) {
+            read_len += chunk.bytes.len();
+        }
+        let _ = chunks.finalize();
+        assert_eq!(read_len, (round + 1) * data.len());
+    }
+    let held_unread = held_receive_buffers(&pair);
+
+    // Reading the datagrams releases what they held
+    let mut received = 0;
+    while let Some(datagram) = pair.server_datagrams(server_ch).recv() {
+        assert_eq!(&datagram[..], &data[..len]);
+        received += 1;
+    }
+    assert_eq!(received, UNREAD_DATAGRAMS);
+    assert_eq!(held_receive_buffers(&pair), 0);
+    held_unread
+}
+
+/// Size of the client's batches that the server still refers to
+fn held_receive_buffers(pair: &Pair) -> usize {
+    let batches = pair.client_batches.as_ref().unwrap();
+    let held = batches.iter().filter(|(batch, _)| !batch.is_unique());
+    held.map(|(_, size)| size).sum()
+}
