@@ -1,9 +1,4 @@
-#![cfg(any(feature = "rustls-aws-lc-rs", feature = "rustls-ring"))]
-
-#[cfg(all(feature = "rustls-aws-lc-rs", not(feature = "rustls-ring")))]
-use rustls::crypto::aws_lc_rs::default_provider;
-#[cfg(feature = "rustls-ring")]
-use rustls::crypto::ring::default_provider;
+#![cfg(feature = "rustls-aws-lc-rs")]
 
 use std::{
     convert::TryInto,
@@ -32,6 +27,8 @@ use proto::{
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use rustls::{
     RootCertStore,
+    crypto::Identity,
+    enums::ApplicationProtocol,
     pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
 };
 use tokio::time::{sleep, timeout};
@@ -298,14 +295,24 @@ impl EndpointFactory {
     }
 
     fn endpoint_with_config(&self, transport_config: TransportConfig) -> Endpoint {
+        let cert = self.cert.cert.der().clone();
         let key = PrivateKeyDer::Pkcs8(self.cert.signing_key.serialize_der().into());
         let transport_config = Arc::new(transport_config);
-        let mut server_config =
-            crate::ServerConfig::with_single_cert(vec![self.cert.cert.der().clone()], key).unwrap();
+        let mut server_crypto = rustls::ServerConfig::builder(Arc::new(default_provider()))
+            .with_no_client_auth()
+            .with_single_cert(
+                Arc::new(Identity::from_cert_chain(vec![cert.clone()]).unwrap()),
+                key,
+            )
+            .unwrap();
+        server_crypto.max_early_data_size = u32::MAX;
+        let mut server_config = crate::ServerConfig::with_crypto(Arc::new(
+            QuicServerConfig::try_from(server_crypto).unwrap(),
+        ));
         server_config.transport_config(transport_config.clone());
 
         let mut roots = RootCertStore::empty();
-        roots.add(self.cert.cert.der().clone()).unwrap();
+        roots.add(cert).unwrap();
         let endpoint = Endpoint::new(
             self.endpoint_config.clone(),
             Some(server_config),
@@ -313,7 +320,13 @@ impl EndpointFactory {
             Arc::new(TokioRuntime),
         )
         .unwrap();
-        let mut client_config = ClientConfig::with_root_certificates(Arc::new(roots)).unwrap();
+        let mut client_crypto = rustls::ClientConfig::builder(Arc::new(default_provider()))
+            .with_root_certificates(roots)
+            .with_no_client_auth()
+            .unwrap();
+        client_crypto.enable_early_data = true;
+        let mut client_config =
+            ClientConfig::new(Arc::new(QuicClientConfig::try_from(client_crypto).unwrap()));
         client_config.transport_config(transport_config);
         endpoint.set_default_client_config(client_config);
 
@@ -497,13 +510,14 @@ fn blocking_server_pair(
 ) -> (Endpoint, Endpoint, Arc<HandshakeBlocker>) {
     let factory = EndpointFactory::new();
     let key = PrivateKeyDer::Pkcs8(factory.cert.signing_key.serialize_der().into());
-    let mut server_crypto = rustls::ServerConfig::builder_with_provider(default_provider().into())
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .unwrap()
+    let mut server_crypto = rustls::ServerConfig::builder(Arc::new(default_provider()))
         .with_no_client_auth()
-        .with_single_cert(vec![factory.cert.cert.der().clone()], key)
+        .with_single_cert(
+            Arc::new(Identity::from_cert_chain(vec![factory.cert.cert.der().clone()]).unwrap()),
+            key,
+        )
         .unwrap();
-    server_crypto.alpn_protocols = vec![server_alpn.to_vec()];
+    server_crypto.alpn_protocols = vec![ApplicationProtocol::from(server_alpn.to_vec())];
     let mut server_config = crate::ServerConfig::with_crypto(Arc::new(
         QuicServerConfig::try_from(server_crypto).unwrap(),
     ));
@@ -524,12 +538,11 @@ fn blocking_server_pair(
     let mut roots = RootCertStore::empty();
     roots.add(factory.cert.cert.der().clone()).unwrap();
     let client = Endpoint::client(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap();
-    let mut client_crypto = rustls::ClientConfig::builder_with_provider(default_provider().into())
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .unwrap()
+    let mut client_crypto = rustls::ClientConfig::builder(Arc::new(default_provider()))
         .with_root_certificates(roots)
-        .with_no_client_auth();
-    client_crypto.alpn_protocols = vec![client_alpn.to_vec()];
+        .with_no_client_auth()
+        .unwrap();
+    client_crypto.alpn_protocols = vec![ApplicationProtocol::from(client_alpn.to_vec())];
     client.set_default_client_config(ClientConfig::new(Arc::new(
         QuicClientConfig::try_from(client_crypto).unwrap(),
     )));
@@ -972,13 +985,11 @@ fn run_echo(args: EchoArgs) {
 
         let mut roots = RootCertStore::empty();
         roots.add(cert).unwrap();
-        let mut client_crypto =
-            rustls::ClientConfig::builder_with_provider(default_provider().into())
-                .with_safe_default_protocol_versions()
-                .unwrap()
-                .with_root_certificates(roots)
-                .with_no_client_auth();
-        client_crypto.key_log = Arc::new(rustls::KeyLogFile::new());
+        let mut client_crypto = rustls::ClientConfig::builder(Arc::new(default_provider()))
+            .with_root_certificates(roots)
+            .with_no_client_auth()
+            .unwrap();
+        client_crypto.key_log = Arc::new(rustls_util::KeyLogFile::new());
 
         let client = {
             let _guard = runtime.enter();
@@ -2131,4 +2142,20 @@ unsafe fn wake_by_ref_waker(data: *const ()) {
 unsafe fn drop_waker(data: *const ()) {
     // SAFETY: pointer always comes from `Arc::into_raw()` (see `raw_waker()`)
     drop(unsafe { Arc::<WakeCounter>::from_raw(data as *const WakeCounter) });
+}
+
+#[cfg(feature = "rustls-aws-lc-rs-fips")]
+fn default_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::CryptoProvider {
+        kx_groups: vec![rustls_aws_lc_rs::kx_group::SECP256R1].into(),
+        ..rustls_aws_lc_rs::DEFAULT_FIPS_PROVIDER
+    }
+}
+
+#[cfg(all(feature = "rustls-aws-lc-rs", not(feature = "rustls-aws-lc-rs-fips")))]
+fn default_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::CryptoProvider {
+        kx_groups: vec![rustls_aws_lc_rs::kx_group::X25519].into(),
+        ..rustls_aws_lc_rs::DEFAULT_PROVIDER
+    }
 }
