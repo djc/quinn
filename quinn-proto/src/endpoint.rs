@@ -224,20 +224,28 @@ impl Endpoint {
                 RouteDatagramTo::Incoming(incoming_idx) => {
                     let incoming_buffer = &mut self.incoming_buffers[incoming_idx];
                     let config = &incoming_buffer.server_config;
+                    // What keeping the datagram takes, not only what it carries: nothing but its
+                    // header has been looked at, so that it may carry next to nothing
+                    let size = datagram_len as u64 + BUFFERED_DATAGRAM_OVERHEAD;
 
                     if incoming_buffer
                         .total_bytes
-                        .checked_add(datagram_len as u64)
+                        .checked_add(size)
                         .is_some_and(|n| n <= config.incoming_buffer_size)
                         && self
                             .all_incoming_buffers_total_bytes
-                            .checked_add(datagram_len as u64)
+                            .checked_add(size)
                             .is_some_and(|n| n <= config.incoming_buffer_size_total)
                     {
+                        if incoming_buffer.datagrams.is_empty() {
+                            // Room for this one alone: a list grows by itself to room for four,
+                            // more than is counted for one datagram
+                            incoming_buffer.datagrams.reserve_exact(1);
+                        }
                         // Kept until the application decides about the attempt
                         incoming_buffer.datagrams.push(event.into_owned());
-                        incoming_buffer.total_bytes += datagram_len as u64;
-                        self.all_incoming_buffers_total_bytes += datagram_len as u64;
+                        incoming_buffer.total_bytes += size;
+                        self.all_incoming_buffers_total_bytes += size;
                     }
 
                     None
@@ -1075,6 +1083,9 @@ impl Endpoint {
     /// Counter for the number of bytes currently used
     /// in the buffers for Initial and 0-RTT messages for pending incoming connections
     /// and accepts that are still being finalized
+    ///
+    /// As counted toward [`ServerConfig::incoming_buffer_size_total()`]: the size of each datagram
+    /// buffered, and what keeping it takes besides.
     pub fn incoming_buffer_bytes(&self) -> u64 {
         self.all_incoming_buffers_total_bytes
     }
@@ -1131,8 +1142,25 @@ impl fmt::Debug for Endpoint {
 struct IncomingBuffer {
     server_config: Arc<ServerConfig>,
     datagrams: Vec<DatagramConnectionEvent>,
+    /// What the datagrams count as toward the limits: the size of each, and
+    /// [`BUFFERED_DATAGRAM_OVERHEAD`]
     total_bytes: u64,
 }
+
+/// What a datagram buffered for a connection attempt counts as toward the limits besides its size
+///
+/// The datagram is kept as a record in the list of the attempt, and as copies of its first packet
+/// and of what follows that packet in it: two allocations (`DatagramConnectionEvent::into_owned`).
+/// The list grows by doubling, so that it may have room for two records to a datagram. An
+/// allocator rounds each allocation up and may put a header in front of it: glibc on a 64-bit
+/// target adds less than 32 bytes. With these counted, what the datagrams of an attempt take on the
+/// heap stays within what they count as, however little each of them carries.
+///
+/// Allocators that round to size classes add more to a larger allocation: jemalloc and mimalloc
+/// give out 1280 bytes for 1184 or 1200. Datagrams of 1200 bytes may then take up to 4% more than
+/// they count as.
+pub(crate) const BUFFERED_DATAGRAM_OVERHEAD: u64 =
+    2 * size_of::<DatagramConnectionEvent>() as u64 + 2 * 32;
 
 /// Part of protocol state incoming datagrams can be routed to
 #[derive(Copy, Clone, Debug)]

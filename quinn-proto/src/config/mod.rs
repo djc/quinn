@@ -332,6 +332,10 @@ impl ServerConfig {
     /// registered as an active connection or otherwise disposed of. Packets received in excess of
     /// this limit are dropped, which may cause 0-RTT or handshake data to have to be retransmitted.
     ///
+    /// A datagram counts as its size and a few hundred bytes more, for what keeping it takes
+    /// besides, so that the limit bounds the memory that the buffered datagrams take even when each
+    /// of them carries next to nothing.
+    ///
     /// The default value is set to 10 MiB--an amount such that in most situations a client would
     /// not transmit that much 0-RTT data faster than the server handles the corresponding
     /// [`Incoming`][crate::Incoming].
@@ -346,6 +350,9 @@ impl ServerConfig {
     /// is either registered as an active connection or otherwise disposed of. Packets received in
     /// excess of this limit are dropped, which may cause 0-RTT or handshake data to have to be
     /// retransmitted.
+    ///
+    /// Datagrams count toward this limit as they do toward
+    /// [`incoming_buffer_size()`](Self::incoming_buffer_size).
     ///
     /// The default value is set to 100 MiB--a generous amount that still prevents memory
     /// exhaustion in most contexts.

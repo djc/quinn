@@ -29,6 +29,7 @@ use crate::{
     Duration, Instant,
     cid_generator::{ConnectionIdGenerator, RandomConnectionIdGenerator},
     crypto::rustls::QuicServerConfig,
+    endpoint::BUFFERED_DATAGRAM_OVERHEAD,
     frame::FrameStruct,
     shared::{ConnectionEventInner, DatagramConnectionEvent},
     transport_parameters::TransportParameters,
@@ -36,6 +37,7 @@ use crate::{
 mod util;
 use util::*;
 
+mod heap;
 mod token;
 
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
@@ -860,13 +862,18 @@ fn zero_rtt_rejection() {
     let _ = chunks.finalize();
 }
 
+/// Limit on the incoming buffer for [`test_zero_rtt_incoming_limit`]: room for three datagrams of
+/// 1200 bytes, each counted with what keeping it takes besides, and not for a fourth
+const ZERO_RTT_INCOMING_LIMIT: u64 = 4000 + 3 * BUFFERED_DATAGRAM_OVERHEAD;
+
 fn test_zero_rtt_incoming_limit<F: FnOnce(&mut ServerConfig)>(configure_server: F) {
-    // caller sets the server limit to 4000 bytes
+    // caller sets the server limit to `ZERO_RTT_INCOMING_LIMIT`
     // the client writes 8000 bytes
     const CLIENT_WRITES: usize = 8000;
     // this gets split across 8 packets
     // the first packet is stored in the Incoming
-    // the next three are incoming-buffered, bringing the incoming buffer size to 3600 bytes
+    // the next three are incoming-buffered: their 3600 bytes and what keeping each takes besides
+    // fill the incoming buffer to short of a fourth
     // the last four are dropped due to the buffering limit and must be retransmitted
     const EXPECTED_DROPPED: u64 = 4;
 
@@ -900,6 +907,10 @@ fn test_zero_rtt_incoming_limit<F: FnOnce(&mut ServerConfig)>(configure_server: 
         .write(&vec![0; CLIENT_WRITES])
         .unwrap();
     pair.drive();
+    assert_eq!(
+        pair.server.incoming_buffer_bytes(),
+        3 * (1200 + BUFFERED_DATAGRAM_OVERHEAD)
+    );
     let incoming = pair.server.waiting_incoming.pop().unwrap();
     assert!(pair.server.waiting_incoming.is_empty());
     let _ = pair.server.try_accept(incoming, pair.time);
@@ -956,15 +967,101 @@ fn test_zero_rtt_incoming_limit<F: FnOnce(&mut ServerConfig)>(configure_server: 
 #[test]
 fn zero_rtt_incoming_buffer_size() {
     test_zero_rtt_incoming_limit(|config| {
-        config.incoming_buffer_size(4000);
+        config.incoming_buffer_size(ZERO_RTT_INCOMING_LIMIT);
     });
 }
 
 #[test]
 fn zero_rtt_incoming_buffer_size_total() {
     test_zero_rtt_incoming_limit(|config| {
-        config.incoming_buffer_size_total(4000);
+        config.incoming_buffer_size_total(ZERO_RTT_INCOMING_LIMIT);
     });
+}
+
+/// Datagrams buffered for a connection attempt take no more memory than they count as toward the
+/// limits, however little each of them carries
+///
+/// The least that passes for a datagram of a connection attempt is the header of a 0-RTT packet
+/// with nothing after it: 16 bytes, with a destination connection ID of 8 bytes, the shortest that
+/// a client may choose. Nothing but that header is looked at before the datagram is buffered.
+#[test]
+fn incoming_buffer_limits_bound_memory() {
+    const LIMIT: u64 = 16 * 1024;
+    for total in [false, true] {
+        for tail in [&[][..], &[0]] {
+            let mut server_config = server_config();
+            let limit = match total {
+                false => {
+                    server_config.incoming_buffer_size(LIMIT);
+                    "the limit per attempt"
+                }
+                true => {
+                    server_config.incoming_buffer_size_total(LIMIT);
+                    "the limit on all attempts"
+                }
+            };
+            let mut pair = Pair::new(Default::default(), server_config);
+            pair.server.handle_incoming = Box::new(|_| IncomingConnectionBehavior::Wait);
+            let mut client_config = client_config();
+            client_config.initial_dst_cid_provider(Arc::new(|| ConnectionId::new(&[0xab; 8])));
+            pair.begin_connect(client_config);
+            pair.drive_client();
+            pair.drive_server();
+            assert_eq!(pair.server.waiting_incoming.len(), 1);
+            assert_eq!(pair.server.incoming_buffer_bytes(), 0);
+
+            // The header of a 0-RTT packet of version 1: the connection ID of the attempt, no
+            // source connection ID and no payload; then `tail`, after the packet
+            let mut datagram = hex!("d0 00000001 08 abababababababab 00 00").to_vec();
+            datagram.extend_from_slice(tail);
+            let start = heap::Held::now();
+            let mut buffered = 0;
+            // The number of datagrams at which they hold the most for what they count as, what
+            // they hold and what they count as then
+            let mut worst = (0, 0, 1);
+            loop {
+                let counted = pair.server.incoming_buffer_bytes();
+                let event = pair.server.handle(
+                    pair.time,
+                    pair.client.addr,
+                    None,
+                    None,
+                    datagram[..].into(),
+                    &mut Vec::new(),
+                );
+                assert!(event.is_none());
+                if pair.server.incoming_buffer_bytes() == counted {
+                    break;
+                }
+                buffered += 1;
+                let (held, counted) = (start.since() as u64, pair.server.incoming_buffer_bytes());
+                if held * worst.2 > worst.1 * counted {
+                    worst = (buffered, held, counted);
+                }
+            }
+            // As many as the limit has room for
+            let counted = pair.server.incoming_buffer_bytes();
+            assert!(buffered > 0 && counted <= LIMIT && counted + counted / buffered > LIMIT);
+            let held = start.since() as u64;
+            assert!(
+                worst.1 <= worst.2,
+                "with {limit} of {LIMIT}, {buffered} datagrams of {} bytes hold {held} bytes, \
+                 {:.1} times the {counted} they count as; at the worst, {} hold {}, {:.1} times \
+                 the {} they count as",
+                datagram.len(),
+                held as f64 / counted as f64,
+                worst.0,
+                worst.1,
+                worst.1 as f64 / worst.2 as f64,
+                worst.2,
+            );
+
+            // They go with the attempt
+            let incoming = pair.server.waiting_incoming.pop().unwrap();
+            pair.server.ignore(incoming);
+            assert_eq!(pair.server.incoming_buffer_bytes(), 0);
+        }
+    }
 }
 
 /// Verify that datagrams arriving while a connection is in the `Accepting` state (between
