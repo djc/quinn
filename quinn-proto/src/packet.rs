@@ -6,7 +6,7 @@ use thiserror::Error;
 use crate::{
     ConnectionId,
     coding::{self, BufExt, BufMutExt},
-    crypto,
+    crypto, is_oversized_backing,
 };
 
 /// Decodes a QUIC packet's invariant header
@@ -37,6 +37,38 @@ impl PartialDecode {
         supported_versions: &[u32],
         grease_quic_bit: bool,
     ) -> Result<(Self, Option<BytesMut>), PacketDecodeError> {
+        Self::decode(
+            bytes,
+            cid_parser,
+            supported_versions,
+            grease_quic_bit,
+            TailBacking::CopyIfOversized,
+        )
+    }
+
+    /// Begin decoding a trailing packet from a coalesced datagram
+    pub(crate) fn new_coalesced(
+        bytes: BytesMut,
+        cid_parser: &(impl ConnectionIdParser + ?Sized),
+        supported_versions: &[u32],
+        grease_quic_bit: bool,
+    ) -> Result<(Self, Option<BytesMut>), PacketDecodeError> {
+        Self::decode(
+            bytes,
+            cid_parser,
+            supported_versions,
+            grease_quic_bit,
+            TailBacking::AlwaysCopy,
+        )
+    }
+
+    fn decode(
+        bytes: BytesMut,
+        cid_parser: &(impl ConnectionIdParser + ?Sized),
+        supported_versions: &[u32],
+        grease_quic_bit: bool,
+        tail_backing: TailBacking,
+    ) -> Result<(Self, Option<BytesMut>), PacketDecodeError> {
         let mut buf = io::Cursor::new(bytes);
         let plain_header =
             ProtectedHeader::decode(&mut buf, cid_parser, supported_versions, grease_quic_bit)?;
@@ -46,13 +78,36 @@ impl PartialDecode {
             .map(|len| (buf.position() + len) as usize)
             .unwrap_or(dgram_len);
         match dgram_len.cmp(&packet_len) {
-            Ordering::Equal => Ok((Self { plain_header, buf }, None)),
+            Ordering::Equal => {
+                let bytes = buf.get_mut();
+                let should_copy = match tail_backing {
+                    // Detach when a caller hands in a small datagram inside a larger reusable
+                    // `BytesMut`.
+                    TailBacking::CopyIfOversized => {
+                        is_oversized_backing(bytes.len(), bytes.capacity())
+                    }
+                    // `BytesMut::advance` in the `Greater` arm shrinks `capacity()` to the tail's
+                    // length while keeping the outer coalesced datagram pinned, so copy out once.
+                    TailBacking::AlwaysCopy => true,
+                };
+                if should_copy {
+                    *bytes = BytesMut::from(&bytes[..]);
+                }
+                Ok((Self { plain_header, buf }, None))
+            }
             Ordering::Less => Err(PacketDecodeError::InvalidHeader(
                 "packet too short to contain payload length",
             )),
             Ordering::Greater => {
-                let rest = Some(buf.get_mut().split_off(packet_len));
-                Ok((Self { plain_header, buf }, rest))
+                // Copy out only this packet and advance `rest` so each packet gets its own
+                // allocation without O(n^2) tail copying across coalesced packets.
+                let pos = buf.position();
+                let mut rest = buf.into_inner();
+                let packet = BytesMut::from(&rest[..packet_len]);
+                rest.advance(packet_len);
+                let mut buf = io::Cursor::new(packet);
+                buf.set_position(pos);
+                Ok((Self { plain_header, buf }, Some(rest)))
             }
         }
     }
@@ -233,6 +288,21 @@ impl Packet {
         };
         self.header_data[0] & mask == 0
     }
+
+    /// Size of the backing allocation shared by `header_data` and `payload`
+    ///
+    /// `PartialDecode::finish` splits `header_data` from the front of the same `BytesMut`
+    /// allocation, and in-place AEAD decryption shrinks `payload.len()` without shrinking
+    /// `payload.capacity()`. Assumes no unconsumed prefix was `advance`d off the front.
+    pub(crate) fn backing_size(&self) -> usize {
+        self.header_data.len() + self.payload.capacity()
+    }
+}
+
+#[derive(Clone, Copy)]
+enum TailBacking {
+    AlwaysCopy,
+    CopyIfOversized,
 }
 
 pub(crate) struct InitialPacket {

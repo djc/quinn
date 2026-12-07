@@ -2120,7 +2120,9 @@ impl Connection {
 
         match &mut self.state {
             State::Handshake(state) => {
-                state.expected_token = packet.header.token.clone();
+                // Detach from the Initial packet buffer so `expected_token` does not pin it
+                // for the duration of the handshake.
+                state.expected_token = Bytes::copy_from_slice(&packet.header.token);
             }
             _ => unreachable!("first packet must be delivered in Handshake state"),
         }
@@ -2188,7 +2190,7 @@ impl Connection {
         &mut self,
         space: SpaceId,
         crypto: &frame::Crypto,
-        payload_len: usize,
+        allocation_size: usize,
     ) -> Result<(), TransportError> {
         let expected = if !self.state.is_handshake() {
             SpaceId::Data
@@ -2223,7 +2225,7 @@ impl Connection {
 
         space
             .crypto_stream
-            .insert(crypto.offset, crypto.data.clone(), payload_len)
+            .insert(crypto.offset, crypto.data.clone(), allocation_size)
             .map_err(|_| TransportError::INTERNAL_ERROR("too many gaps in crypto stream buffer"))?;
 
         while let Some(chunk) = space.crypto_stream.read(usize::MAX, true) {
@@ -2332,7 +2334,7 @@ impl Connection {
         self.path.total_recvd = self.path.total_recvd.saturating_add(data.len() as u64);
         let mut remaining = Some(data);
         while let Some(data) = remaining {
-            match PartialDecode::new(
+            match PartialDecode::new_coalesced(
                 data,
                 &FixedLengthConnectionIdParser::new(self.local_cid_state.cid_len()),
                 &[self.version],
@@ -2699,7 +2701,8 @@ impl Connection {
                 let ConnectionSide::Client { token, .. } = &mut self.side else {
                     unreachable!("we already short-circuited if we're server");
                 };
-                *token = packet.payload.freeze().split_to(token_len);
+                // Copy out so the stored Retry token does not retain the Retry packet buffer.
+                *token = Bytes::copy_from_slice(&packet.payload[..token_len]);
                 self.state = State::Handshake(state::Handshake {
                     expected_token: Bytes::new(),
                     rem_cid_set: false,
@@ -2855,9 +2858,10 @@ impl Connection {
         packet: Packet,
     ) -> Result<(), TransportError> {
         debug_assert_ne!(packet.header.space(), SpaceId::Data);
-        let payload_len = packet.payload.len();
+        let backing_size = packet.backing_size();
         let mut ack_eliciting = false;
-        for result in frame::Iter::new(packet.payload.freeze())? {
+        let mut frames = frame::Iter::with_backing_size(packet.payload.freeze(), backing_size)?;
+        while let Some(result) = frames.next() {
             let frame = result?;
             let span = match frame {
                 Frame::Padding => continue,
@@ -2873,7 +2877,8 @@ impl Connection {
             match frame {
                 Frame::Padding | Frame::Ping => {}
                 Frame::Crypto(frame) => {
-                    self.read_crypto(packet.header.space(), &frame, payload_len)?;
+                    let allocation_size = frames.slice_backing_size(frame.data.len());
+                    self.read_crypto(packet.header.space(), &frame, allocation_size)?;
                 }
                 Frame::Ack(ack) => {
                     self.on_ack_received(now, packet.header.space(), ack)?;
@@ -2913,12 +2918,12 @@ impl Connection {
         number: u64,
         packet: Packet,
     ) -> Result<(), TransportError> {
+        let backing_size = packet.backing_size();
         let payload = packet.payload.freeze();
         let mut is_probing_packet = true;
         let mut close = None;
-        let payload_len = payload.len();
         let mut ack_eliciting = false;
-        let mut frames = frame::Iter::new(payload)?;
+        let mut frames = frame::Iter::with_backing_size(payload, backing_size)?;
         while let Some((result, frame_size)) = frames.next_with_size() {
             let frame = result?;
             let span = match frame {
@@ -2964,10 +2969,16 @@ impl Connection {
             }
             match frame {
                 Frame::Crypto(frame) => {
-                    self.read_crypto(SpaceId::Data, &frame, payload_len)?;
+                    let allocation_size = frames.slice_backing_size(frame.data.len());
+                    self.read_crypto(SpaceId::Data, &frame, allocation_size)?;
                 }
                 Frame::Stream(frame) => {
-                    if self.streams.received(frame, payload_len)?.should_transmit() {
+                    let allocation_size = frames.slice_backing_size(frame.data.len());
+                    if self
+                        .streams
+                        .received(frame, allocation_size)?
+                        .should_transmit()
+                    {
                         self.spaces[SpaceId::Data].pending.max_data = true;
                     }
                 }
