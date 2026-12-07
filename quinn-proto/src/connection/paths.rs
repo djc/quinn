@@ -62,6 +62,7 @@ impl PathData {
         generation: u64,
         now: Instant,
         config: &TransportConfig,
+        mtu_constraint: Option<u16>,
     ) -> Self {
         let congestion = config
             .congestion_controller_factory
@@ -96,6 +97,7 @@ impl PathData {
                             config.min_mtu,
                             peer_max_udp_payload_size,
                             mtud_config.clone(),
+                            mtu_constraint,
                         )
                     },
                 ),
@@ -489,7 +491,7 @@ mod tests {
         let now = Instant::now();
         let config = TransportConfig::default();
         let remote = "203.0.113.1:4433".parse().unwrap();
-        let mut path = PathData::new(remote, true, None, 0, now, &config);
+        let mut path = PathData::new(remote, true, None, 0, now, &config, None);
         let mtu = path.current_mtu();
         let window = path.congestion.window();
 

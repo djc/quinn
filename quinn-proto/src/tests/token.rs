@@ -30,7 +30,13 @@ fn oversized_cached_initial_token() {
         let mut endpoint = Endpoint::new(Arc::new(EndpointConfig::default()), None, true);
         let now = Instant::now();
         let (_, mut conn) = endpoint
-            .connect(now, config, "[::1]:4433".parse().unwrap(), "localhost")
+            .connect(
+                now,
+                config,
+                "[::1]:4433".parse().unwrap(),
+                "localhost",
+                None,
+            )
             .unwrap();
         let mut buf = Vec::new();
         assert_eq!(
@@ -68,7 +74,7 @@ fn oversized_retry_token() {
         let mut endpoint = Endpoint::new(Arc::new(EndpointConfig::default()), None, true);
         let now = Instant::now();
         let (_, mut conn) = endpoint
-            .connect(now, client_config(), address, "localhost")
+            .connect(now, client_config(), address, "localhost", None)
             .unwrap();
         let mut buf = Vec::new();
         let _ = conn.poll_transmit(now, 1, &mut buf).unwrap();
