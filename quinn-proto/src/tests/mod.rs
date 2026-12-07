@@ -5235,3 +5235,41 @@ fn drive_client_full_batch(pair: &mut Pair) {
     }
     pair.drive_client();
 }
+
+/// The reason of a close, which the application can keep for as long as it likes, doesn't keep
+/// the buffer it was received in alive
+///
+/// With receive batching, a datagram is a slice of a buffer shared by up to 64 datagrams. Keeping
+/// a slice of it as the reason would make each closed connection hold up to 64 KiB.
+#[test]
+fn close_reason_does_not_hold_receive_buffers() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (client_ch, server_ch) = pair.connect();
+    pair.client_batches = Some(Vec::new());
+    let reason = Bytes::from(vec![b'x'; 1000]);
+    let now = pair.time;
+    pair.client_conn_mut(client_ch)
+        .close(now, VarInt::from_u32(42), reason.clone());
+    drive_client_full_batch(&mut pair);
+    pair.drive_server();
+    let mut lost = None;
+    while let Some(event) = pair.server_conn_mut(server_ch).poll() {
+        if let Event::ConnectionLost { reason } = event {
+            lost = Some(reason);
+        }
+    }
+    let Some(ConnectionError::ApplicationClosed(close)) = &lost else {
+        panic!("connection not lost to the close: {lost:?}");
+    };
+    assert_eq!(close.reason, reason);
+    let held = held_receive_buffers(&pair);
+    assert_eq!(
+        held, 0,
+        "receive buffers held by the reason of a close: {held}"
+    );
+
+    // Dropping the error releases what it held
+    drop(lost);
+    assert_eq!(held_receive_buffers(&pair), 0);
+}

@@ -616,6 +616,12 @@ impl Iter {
         Ok(self.bytes.split_to(len as usize))
     }
 
+    /// The same as `take_len`, in an allocation of its own rather than the buffer the packet was
+    /// received in: for data that is kept for longer than the packet is processed
+    fn take_len_copied(&mut self) -> Result<Bytes, UnexpectedEnd> {
+        Ok(Bytes::copy_from_slice(&self.take_len()?))
+    }
+
     fn try_next(&mut self) -> Result<Frame, IterErr> {
         let ty = self.bytes.get::<FrameType>()?;
         self.last_ty = Some(ty);
@@ -632,11 +638,12 @@ impl Iter {
                     let x = self.bytes.get_var()?;
                     if x == 0 { None } else { Some(FrameType(x)) }
                 },
-                reason: self.take_len()?,
+                // Kept with the connection's error, which the application can hold for long
+                reason: self.take_len_copied()?,
             })),
             FrameType::APPLICATION_CLOSE => Frame::Close(Close::Application(ApplicationClose {
                 error_code: self.bytes.get()?,
-                reason: self.take_len()?,
+                reason: self.take_len_copied()?,
             })),
             FrameType::MAX_DATA => Frame::MaxData(self.bytes.get()?),
             FrameType::MAX_STREAM_DATA => Frame::MaxStreamData {
