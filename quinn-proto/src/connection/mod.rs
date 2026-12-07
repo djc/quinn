@@ -176,7 +176,7 @@ pub struct Connection {
     /// Outgoing spin bit state
     spin: bool,
     /// Packet number spaces: initial, handshake, 1-RTT
-    spaces: [PacketSpace; 3],
+    spaces: [PacketSpace; SpaceId::VALUES.len()],
     /// Highest usable packet number space
     highest_space: SpaceId,
     /// 1-RTT keys used prior to a key update
@@ -491,7 +491,7 @@ impl Connection {
         }
 
         // If we need to send a probe, make sure we have something to send.
-        for space in SpaceId::iter() {
+        for space in SpaceId::VALUES {
             if space != SpaceId::Data {
                 self.spaces[space].maybe_queue_probe(false, false, &self.streams);
                 continue;
@@ -553,11 +553,10 @@ impl Connection {
 
         // Iterate over all spaces and find data to send
         let mut space_idx = 0;
-        let spaces = [SpaceId::Initial, SpaceId::Handshake, SpaceId::Data];
-        // This loop will potentially spend multiple iterations in the same `SpaceId`,
-        // so we cannot trivially rewrite it to take advantage of `SpaceId::iter()`.
-        while space_idx < spaces.len() {
-            let space_id = spaces[space_idx];
+        // This loop will potentially spend multiple iterations in the same `SpaceId`, so we cannot
+        // trivially rewrite it to just loop through `SpaceId::VALUES`.
+        while space_idx < SpaceId::VALUES.len() {
+            let space_id = SpaceId::VALUES[space_idx];
             // Number of bytes available for frames if this is a 1-RTT packet. We're guaranteed to
             // be able to send an individual frame at least this large in the next 1-RTT
             // packet. This could be generalized to support every space, but it's only needed to
@@ -1921,7 +1920,8 @@ impl Connection {
     }
 
     fn loss_time_and_space(&self) -> Option<(Instant, SpaceId)> {
-        SpaceId::iter()
+        SpaceId::VALUES
+            .into_iter()
             .filter_map(|id| Some((self.spaces[id].loss_time?, id)))
             .min_by_key(|&(time, _)| time)
     }
@@ -1940,7 +1940,7 @@ impl Connection {
         }
 
         let mut result = None;
-        for space in SpaceId::iter() {
+        for space in SpaceId::VALUES {
             if !self.spaces[space].has_in_flight() {
                 continue;
             }

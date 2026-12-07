@@ -10,7 +10,7 @@ use crate::{RESET_TOKEN_SIZE, Side, TransportError};
 /// Removes header protection of a packet, or returns `None` if the packet was dropped
 pub(super) fn unprotect_header(
     partial_decode: PartialDecode,
-    spaces: &[PacketSpace; 3],
+    spaces: &[PacketSpace; SpaceId::VALUES.len()],
     zero_rtt_crypto: Option<&ZeroRttCrypto>,
     side: Side,
     stateless_reset_token: Option<ResetToken>,
@@ -70,7 +70,7 @@ pub(super) struct UnprotectHeaderResult {
 /// Decrypts a packet's body in-place
 pub(super) fn decrypt_packet_body(
     packet: &mut Packet,
-    spaces: &[PacketSpace; 3],
+    spaces: &[PacketSpace; SpaceId::VALUES.len()],
     zero_rtt_crypto: Option<&ZeroRttCrypto>,
     conn_key_phase: bool,
     prev_crypto: Option<&PrevCrypto>,
