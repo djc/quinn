@@ -87,6 +87,37 @@ impl Assembler {
         Some(chunk)
     }
 
+    /// Pass the stream offset and up to `max_length` bytes of the next chunk to `f` without
+    /// cloning or detaching the prefix slice
+    pub(super) fn read_with(
+        &mut self,
+        max_length: usize,
+        ordered: bool,
+        f: impl FnOnce(u64, &[u8]),
+    ) -> Option<usize> {
+        let skip = self.ready_front_skip(ordered)?;
+        let front = self.data.front().unwrap();
+        let offset = front.offset + skip as u64;
+        let len = max_length.min(front.bytes.len() - skip);
+        f(offset, &front.bytes[skip..skip + len]);
+        if len == 0 {
+            return Some(0);
+        }
+
+        let mut front = self.data.pop_front().unwrap();
+        let consume = skip + len;
+        if consume < front.bytes.len() {
+            self.allocated -= front.advance(consume);
+            self.reinsert_front(front);
+        } else {
+            self.allocated -= front.allocation_size;
+        }
+
+        self.bytes_read += len as u64;
+        self.buffered -= consume;
+        Some(len)
+    }
+
     /// Discard consumed front chunks and return the leading overlap to skip on the next ready
     /// chunk without mutating it in place
     fn ready_front_skip(&mut self, ordered: bool) -> Option<usize> {
@@ -1195,6 +1226,106 @@ mod test {
         assert_eq!(&rem.bytes[..], b"b");
         assert!(!(start..end).contains(&(rem.bytes.as_ptr() as usize)));
         assert_eq!(y.allocated, 0);
+    }
+
+    #[test]
+    fn read_with_reads_prefix_in_place_and_detaches_small_remainder() {
+        let mut x = Assembler::new();
+        let buf = Bytes::from(vec![b'a'; 1400]);
+        let start = buf.as_ptr() as usize;
+        let end = start + buf.len();
+        x.insert(0, buf.clone(), 1400).unwrap();
+
+        // Reading a 16-byte prefix leaves the backing buffer untouched (pointer inside `buf`).
+        let mut out = [0u8; 16];
+        let n = x.read_with(out.len(), true, |off, s| {
+            assert_eq!(off, 0);
+            out.copy_from_slice(s);
+        });
+        assert_eq!(n, Some(16));
+        assert_eq!(&out, &[b'a'; 16]);
+        assert!((start..end).contains(&(x.data[0].bytes.as_ptr() as usize)));
+        assert_eq!(x.allocated, 1400);
+
+        // Reading another 1383 bytes shrinks the remainder to 1 byte, which must detach.
+        let mut bulk = Vec::new();
+        let n = x.read_with(1383, true, |off, s| {
+            assert_eq!(off, 16);
+            bulk.extend_from_slice(s);
+        });
+        assert_eq!(n, Some(1383));
+        assert_eq!(bulk.len(), 1383);
+        assert_eq!(x.allocated, 1);
+        assert!(!(start..end).contains(&(x.data[0].bytes.as_ptr() as usize)));
+
+        let mut last = Vec::new();
+        assert_eq!(
+            x.read_with(16, true, |off, s| {
+                assert_eq!(off, 1399);
+                last.extend_from_slice(s);
+            }),
+            Some(1)
+        );
+        assert_eq!(last, b"a");
+        assert_eq!(x.allocated, 0);
+    }
+
+    #[test]
+    fn read_with_zero_on_overlapping_frames_preserves_sorted_order() {
+        let mut x = Assembler::new();
+        x.insert(0, Bytes::from_static(b"01234"), 5).unwrap();
+        assert_eq!(&x.read(usize::MAX, true).unwrap().bytes[..], b"01234");
+
+        // Two overlapping frames both straddling `bytes_read = 5`.
+        x.insert(0, Bytes::from_static(b"0123456789"), 10).unwrap();
+        x.insert(3, Bytes::from_static(b"3456789abcdefghijklm"), 20)
+            .unwrap();
+        assert_sorted(&x);
+
+        let mut seen = None;
+        assert_eq!(
+            x.read_with(0, true, |off, s| seen = Some((off, s.len()))),
+            Some(0)
+        );
+        assert_eq!(seen, Some((5, 0)));
+        assert_sorted(&x);
+
+        // A later insert and full read must still work on the sorted deque.
+        x.insert(2, Bytes::from_static(b"234567"), 6).unwrap();
+        assert_sorted(&x);
+        let mut got = Vec::new();
+        while x
+            .read_with(usize::MAX, true, |_, s| got.extend_from_slice(s))
+            .is_some()
+        {}
+        assert_eq!(&got[..], b"56789abcdefghijklm");
+        assert_eq!(x.allocated, 0);
+        assert_eq!(x.buffered, 0);
+    }
+
+    #[test]
+    fn read_with_unordered_reports_chunk_offsets() {
+        let mut x = Assembler::new();
+        x.ensure_ordering(false).unwrap();
+        x.insert(10, Bytes::from_static(b"world"), 5).unwrap();
+        x.insert(0, Bytes::from_static(b"hello"), 5).unwrap();
+
+        let mut got = Vec::new();
+        while x
+            .read_with(3, false, |off, s| got.push((off, s.to_vec())))
+            .is_some()
+        {}
+        assert_eq!(
+            got,
+            vec![
+                (0, b"hel".to_vec()),
+                (3, b"lo".to_vec()),
+                (10, b"wor".to_vec()),
+                (13, b"ld".to_vec()),
+            ]
+        );
+        assert_eq!(x.allocated, 0);
+        assert_eq!(x.buffered, 0);
     }
 
     fn next_unordered(x: &mut Assembler) -> Chunk {

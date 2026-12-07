@@ -303,6 +303,36 @@ impl<'a> Chunks<'a> {
     ///
     /// Should call finalize() when done calling this.
     pub fn next(&mut self, max_length: usize) -> Result<Option<Chunk>, ReadError> {
+        self.poll_next(|assembler, ordered| {
+            assembler.read(max_length, ordered).map(|chunk| {
+                let len = chunk.bytes.len();
+                (chunk, len)
+            })
+        })
+    }
+
+    /// Pass the stream offset and up to `max_length` bytes of the next chunk to `f`
+    ///
+    /// Invokes `f` only when data is ready, returning `Ok(Some(len))` with the number of bytes
+    /// passed to `f`. Returns `Ok(None)` when the stream has finished, or `Err` if blocked or
+    /// reset, without invoking `f`. Avoids creating a `Bytes` slice when the caller copies
+    /// directly into its own buffer. Should call `finalize()` when done calling this.
+    pub fn next_with(
+        &mut self,
+        max_length: usize,
+        f: impl FnOnce(u64, &[u8]),
+    ) -> Result<Option<usize>, ReadError> {
+        self.poll_next(|assembler, ordered| {
+            assembler
+                .read_with(max_length, ordered, f)
+                .map(|len| (len, len))
+        })
+    }
+
+    fn poll_next<T>(
+        &mut self,
+        read_fn: impl FnOnce(&mut Assembler, bool) -> Option<(T, usize)>,
+    ) -> Result<Option<T>, ReadError> {
         let rs = match &mut self.state {
             ChunksState::Readable(rs) => rs,
             ChunksState::Reset(error_code) => {
@@ -311,12 +341,12 @@ impl<'a> Chunks<'a> {
             ChunksState::Finished => {
                 return Ok(None);
             }
-            ChunksState::Finalized => panic!("must not call next() after finalize()"),
+            ChunksState::Finalized => panic!("must not read after finalize()"),
         };
 
-        if let Some(chunk) = rs.assembler.read(max_length, self.ordered) {
-            self.read += chunk.bytes.len() as u64;
-            return Ok(Some(chunk));
+        if let Some((out, len)) = read_fn(&mut rs.assembler, self.ordered) {
+            self.read += len as u64;
+            return Ok(Some(out));
         }
 
         match rs.state {

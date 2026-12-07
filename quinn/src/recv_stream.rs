@@ -144,9 +144,8 @@ impl RecvStream {
                     return ReadStatus::Readable(());
                 }
 
-                match chunks.next(buf.remaining()) {
-                    Ok(Some(chunk)) => {
-                        buf.put_slice(&chunk.bytes);
+                match chunks.next_with(buf.remaining(), |_, data| buf.put_slice(data)) {
+                    Ok(Some(_)) => {
                         read = true;
                     }
                     res => return (if read { Some(()) } else { None }, res.err()).into(),
