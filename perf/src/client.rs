@@ -105,7 +105,7 @@ pub async fn run(opt: Opt) -> Result<()> {
 
     let endpoint = quinn::Endpoint::new(endpoint_cfg, None, socket, Arc::new(TokioRuntime))?;
 
-    let mut provider = rustls_ring::DEFAULT_PROVIDER;
+    let mut provider = rustls_aws_lc_rs::DEFAULT_PROVIDER;
     provider.tls13_cipher_suites = PERF_CIPHER_SUITES.into();
     let provider = Arc::new(provider);
 

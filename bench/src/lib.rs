@@ -63,7 +63,7 @@ pub async fn connect_client(
     let mut roots = RootCertStore::empty();
     roots.add(server_cert)?;
 
-    let mut provider = rustls_ring::DEFAULT_PROVIDER;
+    let mut provider = rustls_aws_lc_rs::DEFAULT_PROVIDER;
     provider.tls13_cipher_suites = vec![opt.cipher.as_rustls()].into();
 
     let crypto = rustls::ClientConfig::builder(Arc::new(provider))
@@ -72,8 +72,8 @@ pub async fn connect_client(
 
     // Initial packets always use AES-128-GCM, independent of the negotiated cipher suite
     let initial =
-        rustls::quic::Suite::try_from(rustls_ring::cipher_suite::TLS13_AES_128_GCM_SHA256)
-            .expect("ring AES-128-GCM supports QUIC");
+        rustls::quic::Suite::try_from(rustls_aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256)
+            .expect("AWS-LC AES-128-GCM supports QUIC");
     let crypto = QuicClientConfig::with_initial(Arc::new(crypto), initial)?;
     let mut client_config = quinn::ClientConfig::new(Arc::new(crypto));
     client_config.transport_config(Arc::new(transport_config(&opt)));
@@ -231,7 +231,7 @@ pub enum CipherSuite {
 
 impl CipherSuite {
     pub fn as_rustls(self) -> &'static rustls::Tls13CipherSuite {
-        use rustls_ring::cipher_suite;
+        use rustls_aws_lc_rs::cipher_suite;
         match self {
             Self::Aes128 => cipher_suite::TLS13_AES_128_GCM_SHA256,
             Self::Aes256 => cipher_suite::TLS13_AES_256_GCM_SHA384,

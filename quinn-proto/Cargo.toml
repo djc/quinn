@@ -13,20 +13,17 @@ workspace = ".."
 [features]
 # NOTE: Please keep this in sync with the feature list in `.github/workflows/codecov.yml`, see
 # comment in that file for more information.
-default = ["rustls-ring", "tracing-log", "bloom"]
+default = ["rustls-aws-lc-rs", "tracing-log", "bloom"]
 aws-lc-rs = ["dep:aws-lc-rs", "aws-lc-rs?/aws-lc-sys", "aws-lc-rs?/prebuilt-nasm"]
 aws-lc-rs-fips = ["aws-lc-rs", "aws-lc-rs?/fips"]
 # Enables BloomTokenLog, and uses it by default
 bloom = ["dep:fastbloom"]
-# For backwards compatibility, `rustls` forwards to `rustls-ring`
-rustls = ["rustls-ring"]
+# For backwards compatibility, `rustls` forwards to `rustls-aws-lc-rs`
+rustls = ["rustls-aws-lc-rs"]
 # Enable rustls with the `aws-lc-rs` crypto provider
 rustls-aws-lc-rs = ["dep:rustls", "dep:rustls-aws-lc-rs", "aws-lc-rs"]
 rustls-aws-lc-rs-fips = ["rustls-aws-lc-rs", "aws-lc-rs-fips", "rustls-aws-lc-rs?/fips"]
-# Enable rustls with the `ring` crypto provider
-rustls-ring = ["dep:rustls", "dep:rustls-ring", "ring"]
 ring = ["dep:ring"]
-# Enable rustls ring provider and direct ring usage
 # Provides `ClientConfig::with_platform_verifier()` convenience method
 platform-verifier = ["dep:rustls-platform-verifier"]
 # Configure `tracing` to log events via `log` if no `tracing` subscriber exists.
@@ -50,7 +47,6 @@ ring = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
 rustls-aws-lc-rs = { workspace = true, optional = true }
 rustls-platform-verifier = { workspace = true, optional = true }
-rustls-ring = { workspace = true, optional = true }
 slab = { workspace = true }
 thiserror = { workspace = true }
 tinyvec = { workspace = true, features = ["alloc"] }
@@ -77,4 +73,4 @@ workspace = true
 
 [package.metadata.docs.rs]
 # all non-default features except fips (cannot build on docs.rs environment)
-features = ["rustls-aws-lc-rs", "rustls-ring", "platform-verifier", "log", "rustls-log"]
+features = ["rustls-aws-lc-rs", "platform-verifier", "log", "rustls-log"]

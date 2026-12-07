@@ -1,4 +1,4 @@
-#![cfg(any(feature = "rustls-aws-lc-rs", feature = "rustls-ring"))]
+#![cfg(feature = "rustls-aws-lc-rs")]
 
 use std::{
     convert::TryInto,
@@ -2144,7 +2144,7 @@ unsafe fn drop_waker(data: *const ()) {
     drop(unsafe { Arc::<WakeCounter>::from_raw(data as *const WakeCounter) });
 }
 
-#[cfg(all(feature = "rustls-aws-lc-rs-fips", not(feature = "rustls-ring")))]
+#[cfg(feature = "rustls-aws-lc-rs-fips")]
 fn default_provider() -> rustls::crypto::CryptoProvider {
     rustls::crypto::CryptoProvider {
         kx_groups: vec![rustls_aws_lc_rs::kx_group::SECP256R1].into(),
@@ -2152,19 +2152,10 @@ fn default_provider() -> rustls::crypto::CryptoProvider {
     }
 }
 
-#[cfg(all(
-    feature = "rustls-aws-lc-rs",
-    not(feature = "rustls-aws-lc-rs-fips"),
-    not(feature = "rustls-ring")
-))]
+#[cfg(all(feature = "rustls-aws-lc-rs", not(feature = "rustls-aws-lc-rs-fips")))]
 fn default_provider() -> rustls::crypto::CryptoProvider {
     rustls::crypto::CryptoProvider {
         kx_groups: vec![rustls_aws_lc_rs::kx_group::X25519].into(),
         ..rustls_aws_lc_rs::DEFAULT_PROVIDER
     }
-}
-
-#[cfg(feature = "rustls-ring")]
-fn default_provider() -> rustls::crypto::CryptoProvider {
-    rustls_ring::DEFAULT_PROVIDER
 }

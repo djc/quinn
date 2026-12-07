@@ -395,7 +395,7 @@ dependencies = [
  "quinn",
  "rcgen",
  "rustls",
- "rustls-ring",
+ "rustls-aws-lc-rs",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -463,7 +463,7 @@ dependencies = [
  "quinn",
  "rcgen",
  "rustls",
- "rustls-ring",
+ "rustls-aws-lc-rs",
 ]
 
 [[package]]
@@ -1872,7 +1872,7 @@ dependencies = [
  "quinn-proto",
  "rcgen",
  "rustls",
- "rustls-ring",
+ "rustls-aws-lc-rs",
  "rustls-util",
  "serde",
  "serde_json",
@@ -2044,7 +2044,6 @@ dependencies = [
  "rustc-hash",
  "rustls",
  "rustls-aws-lc-rs",
- "rustls-ring",
  "rustls-util",
  "smol",
  "socket2",
@@ -2078,7 +2077,6 @@ dependencies = [
  "rustls-aws-lc-rs",
  "rustls-pki-types",
  "rustls-platform-verifier",
- "rustls-ring",
  "rustls-util",
  "slab",
  "thiserror 2.0.21",
@@ -2262,7 +2260,7 @@ dependencies = [
 [[package]]
 name = "rustls"
 version = "0.24.0-dev.3"
-source = "git+https://github.com/rustls/rustls.git?branch=main#105b4f8fdcc0fee06e2eeea04672bc9367f347d5"
+source = "git+https://github.com/rustls/rustls.git?branch=main#f3572eba5111c330a7a101b588fc199a04cf08f7"
 dependencies = [
  "rustls-pki-types",
  "rustls-webpki",
@@ -2274,7 +2272,7 @@ dependencies = [
 [[package]]
 name = "rustls-aws-lc-rs"
 version = "0.24.0-dev.3"
-source = "git+https://github.com/rustls/rustls.git?branch=main#105b4f8fdcc0fee06e2eeea04672bc9367f347d5"
+source = "git+https://github.com/rustls/rustls.git?branch=main#f3572eba5111c330a7a101b588fc199a04cf08f7"
 dependencies = [
  "aws-lc-rs",
  "rustls",
@@ -2308,7 +2306,7 @@ dependencies = [
 [[package]]
 name = "rustls-platform-verifier"
 version = "0.8.0"
-source = "git+https://github.com/iadev09/rustls-platform-verifier.git?rev=9dff8f364b64b7618de1887ee08b768c5a28ab14#9dff8f364b64b7618de1887ee08b768c5a28ab14"
+source = "git+https://github.com/iadev09/rustls-platform-verifier.git?rev=63df2e9f8c734f4bee40507b166a73f1ce4bd410#63df2e9f8c734f4bee40507b166a73f1ce4bd410"
 dependencies = [
  "core-foundation",
  "core-foundation-sys",
@@ -2328,24 +2326,12 @@ dependencies = [
 [[package]]
 name = "rustls-platform-verifier-android"
 version = "0.2.1"
-source = "git+https://github.com/iadev09/rustls-platform-verifier.git?rev=9dff8f364b64b7618de1887ee08b768c5a28ab14#9dff8f364b64b7618de1887ee08b768c5a28ab14"
-
-[[package]]
-name = "rustls-ring"
-version = "0.24.0-dev.3"
-source = "git+https://github.com/rustls/rustls.git?branch=main#105b4f8fdcc0fee06e2eeea04672bc9367f347d5"
-dependencies = [
- "ring",
- "rustls",
- "rustls-pki-types",
- "subtle",
- "zeroize",
-]
+source = "git+https://github.com/iadev09/rustls-platform-verifier.git?rev=63df2e9f8c734f4bee40507b166a73f1ce4bd410#63df2e9f8c734f4bee40507b166a73f1ce4bd410"
 
 [[package]]
 name = "rustls-util"
 version = "0.24.0-dev.3"
-source = "git+https://github.com/rustls/rustls.git?branch=main#105b4f8fdcc0fee06e2eeea04672bc9367f347d5"
+source = "git+https://github.com/rustls/rustls.git?branch=main#f3572eba5111c330a7a101b588fc199a04cf08f7"
 dependencies = [
  "rustls",
  "tracing",

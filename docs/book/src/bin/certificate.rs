@@ -17,7 +17,7 @@ fn main() {
 
 #[allow(dead_code)] // Included in `certificate.md`
 fn configure_client() -> Result<ClientConfig, Box<dyn Error>> {
-    let crypto = rustls::ClientConfig::builder(Arc::new(rustls_ring::DEFAULT_PROVIDER))
+    let crypto = rustls::ClientConfig::builder(Arc::new(rustls_aws_lc_rs::DEFAULT_PROVIDER))
         .dangerous()
         .with_custom_certificate_verifier(SkipServerVerification::new())
         .with_no_client_auth()?;
@@ -33,7 +33,7 @@ struct SkipServerVerification(Arc<CryptoProvider>);
 
 impl SkipServerVerification {
     fn new() -> Arc<Self> {
-        Arc::new(Self(Arc::new(rustls_ring::DEFAULT_PROVIDER)))
+        Arc::new(Self(Arc::new(rustls_aws_lc_rs::DEFAULT_PROVIDER)))
     }
 }
 

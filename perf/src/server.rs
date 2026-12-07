@@ -48,7 +48,7 @@ pub async fn run(opt: Opt) -> Result<()> {
         }
     };
 
-    let mut provider = rustls_ring::DEFAULT_PROVIDER;
+    let mut provider = rustls_aws_lc_rs::DEFAULT_PROVIDER;
     provider.tls13_cipher_suites = PERF_CIPHER_SUITES.into();
 
     let mut crypto = rustls::ServerConfig::builder(Arc::new(provider))

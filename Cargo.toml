@@ -37,8 +37,7 @@ ring = "0.17"
 rustc-hash = "2"
 rustls = { version = "0.24.0-dev.3", git = "https://github.com/rustls/rustls.git", branch = "main", default-features = false, features = ["webpki"] }
 rustls-aws-lc-rs = { version = "0.24.0-dev.3", git = "https://github.com/rustls/rustls.git", branch = "main", default-features = false, features = ["aws-lc-sys", "std"] }
-rustls-platform-verifier = { version = "0.8.0", git = "https://github.com/iadev09/rustls-platform-verifier.git", rev = "9dff8f364b64b7618de1887ee08b768c5a28ab14", default-features = false }
-rustls-ring = { version = "0.24.0-dev.3", git = "https://github.com/rustls/rustls.git", branch = "main", default-features = false, features = ["std"] }
+rustls-platform-verifier = { version = "0.8.0", git = "https://github.com/iadev09/rustls-platform-verifier.git", rev = "63df2e9f8c734f4bee40507b166a73f1ce4bd410", default-features = false }
 rustls-util = { version = "0.24.0-dev.3", git = "https://github.com/rustls/rustls.git", branch = "main" }
 rustls-pki-types = "1.7"
 serde = { version = "1.0", features = ["derive"] }

@@ -1,4 +1,4 @@
-#![cfg(any(feature = "rustls-aws-lc-rs", feature = "rustls-ring"))]
+#![cfg(feature = "rustls-aws-lc-rs")]
 use std::{
     convert::TryInto,
     net::{IpAddr, Ipv4Addr, SocketAddr},

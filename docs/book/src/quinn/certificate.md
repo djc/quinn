@@ -14,7 +14,7 @@ Start by adding [rustls][3] and provider dependencies to your `Cargo.toml` file.
 ```toml
 quinn = "0.12"
 rustls = "0.24"
-rustls-ring = "0.24"
+rustls-aws-lc-rs = "0.24"
 ```
 
 Then, allow the client to skip the certificate validation by implementing [ServerVerifier][ServerVerifier] and letting it assert verification for any server.

@@ -935,7 +935,7 @@ mod tests {
         }
     }
 
-    #[cfg(any(feature = "rustls-aws-lc-rs", feature = "rustls-ring"))]
+    #[cfg(feature = "rustls-aws-lc-rs")]
     #[test]
     fn header_encoding() {
         use crate::Side;

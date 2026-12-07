@@ -24,7 +24,7 @@ pub use crate::packet::SpaceId;
 #[cfg(any(feature = "aws-lc-rs", feature = "ring"))]
 pub(crate) mod ring_like;
 /// TLS interface based on rustls
-#[cfg(any(feature = "rustls-aws-lc-rs", feature = "rustls-ring"))]
+#[cfg(feature = "rustls-aws-lc-rs")]
 pub mod rustls;
 
 /// A cryptographic session (commonly TLS)

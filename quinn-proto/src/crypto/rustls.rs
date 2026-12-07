@@ -854,11 +854,7 @@ pub(crate) fn initial_suite_from_provider(provider: &Arc<CryptoProvider>) -> Opt
 }
 
 pub(crate) fn configured_provider() -> Arc<CryptoProvider> {
-    #[cfg(all(feature = "rustls-aws-lc-rs", not(feature = "rustls-ring")))]
-    let provider = rustls_aws_lc_rs::DEFAULT_PROVIDER;
-    #[cfg(feature = "rustls-ring")]
-    let provider = rustls_ring::DEFAULT_PROVIDER;
-    Arc::new(provider)
+    Arc::new(rustls_aws_lc_rs::DEFAULT_PROVIDER)
 }
 
 fn to_vec(params: &TransportParameters) -> Vec<u8> {

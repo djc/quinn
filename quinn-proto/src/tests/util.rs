@@ -731,7 +731,7 @@ fn client_crypto_inner(
     inner.try_into().unwrap()
 }
 
-#[cfg(all(feature = "rustls-aws-lc-rs-fips", not(feature = "rustls-ring")))]
+#[cfg(feature = "rustls-aws-lc-rs-fips")]
 fn test_provider() -> Arc<CryptoProvider> {
     Arc::new(CryptoProvider {
         kx_groups: vec![rustls_aws_lc_rs::kx_group::SECP256R1].into(),
@@ -739,21 +739,12 @@ fn test_provider() -> Arc<CryptoProvider> {
     })
 }
 
-#[cfg(all(
-    feature = "rustls-aws-lc-rs",
-    not(feature = "rustls-aws-lc-rs-fips"),
-    not(feature = "rustls-ring")
-))]
+#[cfg(all(feature = "rustls-aws-lc-rs", not(feature = "rustls-aws-lc-rs-fips")))]
 fn test_provider() -> Arc<CryptoProvider> {
     Arc::new(CryptoProvider {
         kx_groups: vec![rustls_aws_lc_rs::kx_group::X25519].into(),
         ..rustls_aws_lc_rs::DEFAULT_PROVIDER
     })
-}
-
-#[cfg(feature = "rustls-ring")]
-fn test_provider() -> Arc<CryptoProvider> {
-    Arc::new(rustls_ring::DEFAULT_PROVIDER)
 }
 
 pub(super) fn min_opt<T: Ord>(x: Option<T>, y: Option<T>) -> Option<T> {
