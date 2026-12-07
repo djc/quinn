@@ -182,7 +182,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       # Note that we must also update the README when changing the MSRV
-      - uses: dtolnay/rust-toolchain@1.88.0
+      - uses: dtolnay/rust-toolchain@1.90.0
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --locked --lib --all-features -p quinn-udp -p quinn-proto -p quinn
 

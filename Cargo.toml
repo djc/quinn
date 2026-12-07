@@ -4,7 +4,7 @@ default-members = ["quinn", "quinn-proto", "quinn-udp", "bench", "perf"]
 resolver = "2"
 
 [workspace.package]
-rust-version = "1.88.0"
+rust-version = "1.90.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/quinn-rs/quinn"
