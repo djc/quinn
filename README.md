@@ -21,7 +21,7 @@ The project was founded by [Dirkjan Ochtman](https://github.com/djc) and
 - Ordered and unordered stream reads for improved performance
 - Works on stable Rust, tested on Linux, macOS and Windows
 - Pluggable cryptography, with a standard implementation backed by
-  [rustls][rustls] and [*ring*][ring]
+  [rustls][rustls] and [AWS-LC][aws-lc]
 - Application-layer datagrams for small, unreliable messages
 - Future-based async API
 
@@ -113,7 +113,7 @@ crates will always be at least 6 months old at the time of release.
 [quic]: https://quicwg.github.io/
 [issues]: https://github.com/djc/quinn/issues
 [rustls]: https://github.com/ctz/rustls
-[ring]: https://github.com/briansmith/ring
+[aws-lc]: https://github.com/aws/aws-lc-rs
 [talk]: https://paris.rustfest.eu/sessions/a-quic-future-in-rust
 [slides]: https://github.com/djc/talks/blob/ff760845b51ba4836cce82e7f2c640ecb5fd59fa/2018-05-26%20A%20QUIC%20future%20in%20Rust/Quinn-Speaker.pdf
 [animation]: https://dirkjan.ochtman.nl/files/head-of-line-blocking.html
