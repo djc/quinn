@@ -833,9 +833,9 @@ fn congestion_event_visible_to_end_acks() {
     /// Shared record of what the controller observed, in call order.
     #[derive(Default)]
     struct LossOrder {
-        /// Whether a loss had been reported since the previous `on_end_acks`
-        /// call, recorded once per `on_end_acks` call.
-        end_acks_saw_loss: Vec<bool>,
+        /// Whether the most recent `on_end_acks` call saw a loss reported
+        /// since the previous one.
+        end_acks_saw_loss: bool,
         /// Number of loss congestion events reported so far.
         losses: u64,
         /// A loss has been reported and not yet observed by `on_end_acks`.
@@ -873,8 +873,7 @@ fn congestion_event_visible_to_end_acks() {
             _largest_packet_num_acked: Option<u64>,
         ) {
             let mut shared = self.shared.lock().unwrap();
-            let saw_loss = shared.loss_pending;
-            shared.end_acks_saw_loss.push(saw_loss);
+            shared.end_acks_saw_loss = shared.loss_pending;
             shared.loss_pending = false;
         }
 
@@ -918,12 +917,15 @@ fn congestion_event_visible_to_end_acks() {
     transport.congestion_controller_factory(Arc::new(LossOrderFactory {
         shared: shared.clone(),
     }));
+    // The first packet is only declared lost once `packet_threshold` later
+    // packets have been acked, so at least that many packets plus the
+    // dropped one must be in flight.
+    let min_packets = transport.packet_threshold as usize + 1;
     let mut config = client_config();
     config.transport_config(Arc::new(transport));
 
     let mut pair = Pair::default();
     let (client_ch, _) = pair.connect_with(config);
-    let baseline = shared.lock().unwrap().end_acks_saw_loss.len();
 
     let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
     for _ in 0..8 {
@@ -935,8 +937,8 @@ fn congestion_event_visible_to_end_acks() {
     // Emit the packets without delivering them yet
     pair.client.drive(pair.time, pair.server.addr);
     assert!(
-        pair.client.outbound.len() >= 5,
-        "expected several packets in flight, got {}",
+        pair.client.outbound.len() >= min_packets,
+        "expected at least {min_packets} packets in flight, got {}",
         pair.client.outbound.len()
     );
     // Drop the first data packet, so the ACKs for the later ones declare it lost
@@ -965,7 +967,7 @@ fn congestion_event_visible_to_end_acks() {
     // that same call; before the fix the loss only became visible on the
     // next ACK.
     let shared = shared.lock().unwrap();
-    assert_eq!(shared.end_acks_saw_loss[baseline..].last(), Some(&true));
+    assert!(shared.end_acks_saw_loss);
 }
 
 #[test]
