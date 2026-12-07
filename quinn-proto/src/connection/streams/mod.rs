@@ -362,12 +362,18 @@ impl<'a> SendStream<'a> {
             "Called write_immediate when write_limit is Err or less than chunk.len()"
         );
 
+        if chunk.is_empty() {
+            return;
+        }
+
         let max_send_data = self.state.max_send_data(self.id);
         let stream = self
             .state
             .send
             .get_mut(&self.id)
-            .unwrap() // Unwrap safety: write_limit() would have returned Err(ClosedStream)
+            // Unwrap safety: write_limit() would have returned Err(ClosedStream), or would have
+            // short-circuited
+            .unwrap()
             .get_or_insert_with(|| Send::new(max_send_data));
 
         let was_pending = stream.is_pending();
