@@ -62,6 +62,17 @@ impl PartialDecode {
         self.buf.get_ref()
     }
 
+    /// The same, in an allocation of its own rather than the buffer it was received in
+    pub(crate) fn into_owned(self) -> Self {
+        let position = self.buf.position();
+        let mut buf = io::Cursor::new(BytesMut::from(&self.buf.get_ref()[..]));
+        buf.set_position(position);
+        Self {
+            plain_header: self.plain_header,
+            buf,
+        }
+    }
+
     pub(crate) fn initial_header(&self) -> Option<&ProtectedInitialHeader> {
         self.plain_header.as_initial()
     }

@@ -234,7 +234,8 @@ impl Endpoint {
                             .checked_add(datagram_len as u64)
                             .is_some_and(|n| n <= config.incoming_buffer_size_total)
                     {
-                        incoming_buffer.datagrams.push(event);
+                        // Kept until the application decides about the attempt
+                        incoming_buffer.datagrams.push(event.into_owned());
                         incoming_buffer.total_bytes += datagram_len as u64;
                         self.all_incoming_buffers_total_bytes += datagram_len as u64;
                     }
@@ -488,6 +489,9 @@ impl Endpoint {
             )));
         }
 
+        // The packet is kept until the application decides about the attempt, and its token until
+        // the handshake completes
+        let event = event.into_owned();
         let packet = match event.first_decode.finish(Some(&*crypto.header.remote)) {
             Ok(packet) => packet,
             Err(e) => {

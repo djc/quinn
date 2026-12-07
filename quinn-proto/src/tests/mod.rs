@@ -5124,3 +5124,114 @@ fn held_receive_buffers(pair: &Pair) -> usize {
     let held = batches.iter().filter(|(batch, _)| !batch.is_unique());
     held.map(|(_, size)| size).sum()
 }
+
+/// A connection attempt that the application hasn't accepted yet, and a datagram buffered for it,
+/// don't keep the buffers they were received in alive
+///
+/// With receive batching, a datagram is a slice of a buffer shared by up to 64 datagrams. Keeping
+/// that slice would make the attempt hold up to 64 KiB for as long as the application takes to
+/// decide about it.
+#[test]
+fn waiting_connection_does_not_hold_receive_buffers() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    pair.client_batches = Some(Vec::new());
+    pair.server.handle_incoming = Box::new(|_| IncomingConnectionBehavior::Wait);
+    let client_ch = pair.begin_connect(client_config());
+    drive_client_full_batch(&mut pair);
+    pair.drive_server();
+    assert_eq!(pair.server.waiting_incoming.len(), 1);
+    let held_waiting = held_receive_buffers(&pair);
+
+    // The client retransmits its Initial, which the server buffers for the attempt
+    pair.time = pair.client.next_wakeup().unwrap();
+    drive_client_full_batch(&mut pair);
+    pair.drive_server();
+    assert!(pair.server.incoming_buffer_bytes() > 0);
+    let held_buffered = held_receive_buffers(&pair);
+    assert!(
+        held_waiting == 0 && held_buffered == 0,
+        "receive buffers held by a waiting connection attempt, then along with a datagram \
+         buffered for it: {:?}",
+        [held_waiting, held_buffered]
+    );
+
+    // The attempt completes all the same
+    let incoming = pair.server.waiting_incoming.pop().unwrap();
+    let server_ch = pair.server.try_accept(incoming, pair.time).unwrap();
+    pair.drive();
+    assert!(
+        iter::from_fn(|| pair.client_conn_mut(client_ch).poll())
+            .any(|event| matches!(event, Event::Connected))
+    );
+    assert!(!pair.server_conn_mut(server_ch).is_handshaking());
+    assert_eq!(held_receive_buffers(&pair), 0);
+}
+
+/// What follows the first packet of a datagram doesn't keep the datagram alive while a connection
+/// attempt waits for the application, in the attempt's first datagram or in one buffered for it
+#[test]
+fn waiting_incoming_does_not_pin_coalesced_datagram() {
+    use bytes::BufMut as _;
+
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    pair.server.handle_incoming = Box::new(|_| IncomingConnectionBehavior::Wait);
+    pair.begin_connect(client_config());
+    pair.drive_client();
+    let (time, ecn, initial) = pair.server.inbound.pop_back().unwrap();
+    // A copy, so that the test itself keeps nothing the server received
+    let initial = initial.to_vec();
+
+    // The client's Initial with 16 bytes after it, as if another packet were coalesced. The
+    // Initial is copied out of the datagram, so only those 16 bytes may still point into it.
+    // An empty handle on the datagram's allocation tells whether anything still does.
+    let coalesced = |pair: &mut Pair| {
+        let mut datagram = BytesMut::with_capacity(initial.len() + 16);
+        datagram.extend_from_slice(&initial);
+        datagram.put_bytes(0, 16);
+        let watch = datagram.split_off(datagram.len()).freeze();
+        pair.server.inbound.push_back((time, ecn, datagram));
+        pair.drive_server();
+        watch
+    };
+
+    // 1. The first datagram of a connection attempt that waits for the application
+    let first = coalesced(&mut pair);
+    assert_eq!(pair.server.waiting_incoming.len(), 1);
+
+    // 2. A datagram that the endpoint buffers for the waiting attempt
+    let buffered = coalesced(&mut pair);
+    assert!(pair.server.incoming_buffer_bytes() > 0);
+
+    assert!(
+        first.is_unique() && buffered.is_unique(),
+        "16 bytes kept for a waiting connection attempt pin their {}-byte datagram: first {}, \
+         buffered {}",
+        initial.len() + 16,
+        !first.is_unique(),
+        !buffered.is_unique(),
+    );
+}
+
+/// Has the client send what it has to send in one full batch, made up with datagrams of the same
+/// size that the server drops on sight
+///
+/// Whatever is sent from the same address can share a batch with the client's datagrams.
+fn drive_client_full_batch(pair: &mut Pair) {
+    pair.client.drive(pair.time, pair.server.addr);
+    let len = pair.client.outbound.back().unwrap().1.len();
+    while pair.client.outbound.len() < (usize::from(u16::MAX) / len).min(64) {
+        let transmit = Transmit {
+            destination: pair.server.addr,
+            ecn: None,
+            size: len,
+            segment_size: None,
+            src_ip: None,
+        };
+        // A long header with a connection ID longer than any version allows
+        let filler = Bytes::from(vec![0xff; len]);
+        pair.client.outbound.push_back((transmit, filler));
+    }
+    pair.drive_client();
+}
