@@ -86,7 +86,22 @@ fn pending_default_server_v2_survives_disabling_v2() {
     let incoming = pair.server.pop_waiting_incoming();
     pair.server
         .set_server_config(Some(Arc::new(v1_only_server())));
+
+    // A retransmission still belongs to the pending v2 connection after the swap.
+    pair.time = pair.client.next_wakeup().unwrap();
+    pair.drive_client();
+    let retransmissions = pair.server.inbound.len() as u64;
+    let (_, _, retransmission) = pair.server.inbound.front().unwrap();
+    assert_eq!(initial_header(retransmission).version, QUIC_VERSION_2);
+    pair.server.drive_incoming(pair.time, pair.client.addr);
+    assert!(pair.server.outbound.is_empty());
+    assert!(pair.server.waiting_incoming.is_empty());
+
     let server = pair.server.try_accept(incoming, pair.time).unwrap();
+    assert_eq!(
+        pair.server_conn_mut(server).stats().udp_rx.datagrams,
+        retransmissions
+    );
     pair.drive();
     pair.finish_connect(client, server);
     assert_eq!(
