@@ -2504,7 +2504,7 @@ impl Connection {
 
     fn preferred_version(&self, mut offered: impl FnMut(u32) -> bool) -> Option<u32> {
         self.endpoint_config
-            .supported_versions
+            .client_versions()
             .iter()
             .copied()
             .find(|&version| matches!(version, 1 | QUIC_VERSION_2) && offered(version))

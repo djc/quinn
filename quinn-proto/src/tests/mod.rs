@@ -138,9 +138,10 @@ fn version_negotiate_server() {
 
     assert_ne!(buf[0] & 0x80, 0);
     assert_eq!(&buf[1..15], hex!("00000000 04 00000000 04 00000000"));
-    assert!(buf[15..].chunks(4).any(|x| {
-        DEFAULT_SUPPORTED_VERSIONS.contains(&u32::from_be_bytes(x.try_into().unwrap()))
-    }));
+    let (versions, remainder) = buf[15..].as_chunks::<4>();
+    assert!(remainder.is_empty());
+    assert!(versions.contains(&1u32.to_be_bytes()));
+    assert!(versions.contains(&QUIC_VERSION_2.to_be_bytes()));
 }
 
 #[test]

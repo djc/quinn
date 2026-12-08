@@ -18,8 +18,9 @@ use crate::NoneTokenLog;
 #[cfg(any(feature = "rustls-aws-lc-rs", feature = "rustls-ring"))]
 use crate::crypto::rustls::{QuicServerConfig, configured_provider};
 use crate::{
-    DEFAULT_SUPPORTED_VERSIONS, Duration, MAX_CID_SIZE, RandomConnectionIdGenerator, SystemTime,
-    TokenLog, TokenMemoryCache, TokenStore, VarInt, VarIntBoundsExceeded,
+    DEFAULT_SERVER_VERSIONS, DEFAULT_SUPPORTED_VERSIONS, Duration, MAX_CID_SIZE,
+    RandomConnectionIdGenerator, SystemTime, TokenLog, TokenMemoryCache, TokenStore, VarInt,
+    VarIntBoundsExceeded,
     cid_generator::{ConnectionIdGenerator, HashedConnectionIdGenerator},
     crypto::{self, HandshakeTokenKey, HmacKey},
     shared::ConnectionId,
@@ -42,7 +43,7 @@ pub struct EndpointConfig {
     /// Create a cid generator for local cid in Endpoint struct
     pub(crate) connection_id_generator_factory:
         Arc<dyn Fn() -> Box<dyn ConnectionIdGenerator> + Send + Sync>,
-    pub(crate) supported_versions: Vec<u32>,
+    pub(crate) supported_versions: Option<Vec<u32>>,
     pub(crate) grease_quic_bit: bool,
     /// Minimum interval between outgoing stateless reset packets
     pub(crate) min_reset_interval: Duration,
@@ -59,7 +60,7 @@ impl EndpointConfig {
             reset_key,
             max_udp_payload_size: (1500u32 - 28).into(), // Ethernet MTU minus IP + UDP headers
             connection_id_generator_factory: Arc::new(cid_factory),
-            supported_versions: DEFAULT_SUPPORTED_VERSIONS.to_vec(),
+            supported_versions: None,
             grease_quic_bit: true,
             min_reset_interval: Duration::from_millis(20),
             rng_seed: None,
@@ -120,15 +121,16 @@ impl EndpointConfig {
 
     /// Override locally supported QUIC versions
     ///
-    /// QUIC version 2 requires explicitly including [`QUIC_VERSION_2`](crate::QUIC_VERSION_2)
-    /// in this list. Include version 1 to continue accepting it and to allow clients to use
-    /// their default Initial version.
+    /// By default, servers also accept [QUIC version 2](crate::QUIC_VERSION_2) when their crypto
+    /// configuration supports it. Setting a list here replaces the defaults for both incoming
+    /// and outgoing connections. Include version 1 to allow clients to use their default Initial
+    /// version.
     ///
     /// After a Version Negotiation packet, a client can retry between QUIC versions 1 and 2
     /// if the alternative is in this list. [`ClientConfig::version`] selects the first Initial's
     /// version.
     pub fn supported_versions(&mut self, supported_versions: Vec<u32>) -> &mut Self {
-        self.supported_versions = supported_versions;
+        self.supported_versions = Some(supported_versions);
         self
     }
 
@@ -166,6 +168,27 @@ impl EndpointConfig {
     pub fn rng_seed(&mut self, seed: Option<[u8; 32]>) -> &mut Self {
         self.rng_seed = seed;
         self
+    }
+
+    pub(crate) fn client_versions(&self) -> &[u32] {
+        self.supported_versions
+            .as_deref()
+            .unwrap_or(DEFAULT_SUPPORTED_VERSIONS)
+    }
+
+    /// Include v2 when parsing packets for connections admitted by a previous server config.
+    pub(crate) fn packet_versions(&self) -> &[u32] {
+        self.supported_versions
+            .as_deref()
+            .unwrap_or(DEFAULT_SERVER_VERSIONS)
+    }
+
+    pub(crate) fn server_versions(&self, supports_quic_v2: bool) -> &[u32] {
+        if supports_quic_v2 {
+            self.packet_versions()
+        } else {
+            self.client_versions()
+        }
     }
 }
 
@@ -617,7 +640,8 @@ impl ClientConfig {
 
     /// Set the QUIC version for the first Initial packet, defaulting to version 1.
     ///
-    /// The version must be allowed by the local endpoint's [`EndpointConfig::supported_versions`].
+    /// The version must be allowed for outgoing connections by the local endpoint's
+    /// [`EndpointConfig::supported_versions`].
     pub fn version(&mut self, version: u32) -> &mut Self {
         self.version = version;
         self

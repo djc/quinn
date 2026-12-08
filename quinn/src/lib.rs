@@ -40,11 +40,12 @@
 //!
 //! # QUIC version 2
 //!
-//! Add [`QUIC_VERSION_2`] to the endpoint's supported versions on both peers. The client
-//! starts with version 1 by default. After a Version Negotiation packet, it can start one
-//! new attempt on a locally supported alternative and authenticate the choice in a new TLS
-//! handshake. This can add a round trip. To send a version 2 Initial on the first attempt,
-//! also select it in the client configuration:
+//! Servers using the built-in rustls adapter accept version 2 by default. Clients start with
+//! version 1 by default. To allow version 2 for outgoing connections, include
+//! [`QUIC_VERSION_2`] in the endpoint's supported versions. After a Version Negotiation
+//! packet, a client can start one new attempt on a locally supported alternative and
+//! authenticate the choice in a new TLS handshake. This can add a round trip. To send a version
+//! 2 Initial on the first attempt, also select it in the client configuration:
 //!
 //! ```
 //! # fn configure(endpoint: &mut quinn::EndpointConfig, client: &mut quinn::ClientConfig) {

@@ -10,20 +10,18 @@ use super::util::{
 };
 use crate::{
     ConnectError, ConnectionError, ConnectionHandle, ConnectionId, Dir, Endpoint, EndpointConfig,
-    Event, Instant, QUIC_VERSION_2, TransportErrorCode, crypto,
+    Event, Instant, QUIC_VERSION_2, ServerConfig, TransportErrorCode, crypto,
     packet::{FixedLengthConnectionIdParser, Header, PartialDecode, SpaceId},
     transport_parameters::{TransportParameters, VersionInformation},
 };
 
 #[test]
-fn explicit_quic_v2_version_information() {
+fn default_server_accepts_quic_v2() {
     let _guard = subscribe();
     for retry in [false, true] {
-        let mut endpoint_config = EndpointConfig::default();
-        endpoint_config.supported_versions(vec![1, QUIC_VERSION_2]);
         let mut client_config = client_config();
         client_config.version(QUIC_VERSION_2);
-        let mut pair = Pair::new(Arc::new(endpoint_config), server_config());
+        let mut pair = pair_with_v2_client(server_config());
         if retry {
             pair.server.handle_incoming = Box::new(validate_incoming);
         }
@@ -72,6 +70,75 @@ fn explicit_quic_v2_version_information() {
             b"response"[..]
         );
     }
+}
+
+#[test]
+fn pending_default_server_v2_survives_disabling_v2() {
+    let _guard = subscribe();
+    let mut pair = pair_with_v2_client(server_config());
+    pair.server.handle_incoming = Box::new(|_| IncomingConnectionBehavior::Wait);
+    let mut config = client_config();
+    config.version(QUIC_VERSION_2);
+    let client = pair.begin_connect(config);
+    pair.drive_client();
+    pair.server.drive_incoming(pair.time, pair.client.addr);
+
+    let incoming = pair.server.pop_waiting_incoming();
+    pair.server
+        .set_server_config(Some(Arc::new(v1_only_server())));
+    let server = pair.server.try_accept(incoming, pair.time).unwrap();
+    pair.drive();
+    pair.finish_connect(client, server);
+    assert_eq!(
+        pair.client_conn_mut(client)
+            .crypto_session()
+            .transport_parameters()
+            .unwrap()
+            .unwrap()
+            .version_information
+            .unwrap()
+            .chosen,
+        QUIC_VERSION_2
+    );
+}
+
+#[test]
+fn v2_incoming_rejects_v1_only_server_config_override() {
+    let _guard = subscribe();
+    let mut pair = pair_with_v2_client(server_config());
+    pair.server.handle_incoming = Box::new(|_| IncomingConnectionBehavior::Wait);
+    let mut config = client_config();
+    config.version(QUIC_VERSION_2);
+    let client = pair.begin_connect(config);
+    pair.drive_client();
+    pair.server.drive_incoming(pair.time, pair.client.addr);
+
+    let incoming = pair.server.pop_waiting_incoming();
+    let mut response = Vec::new();
+    let error = pair
+        .server
+        .accept(
+            incoming,
+            pair.time,
+            &mut response,
+            Some(Arc::new(v1_only_server())),
+        )
+        .unwrap_err();
+    assert!(matches!(
+        error.cause,
+        ConnectionError::TransportError(error) if error.code == TransportErrorCode::CONNECTION_REFUSED
+    ));
+    let transmit = error.response.expect("expected an Initial close");
+    pair.client
+        .inbound
+        .push_back((pair.time, transmit.ecn, response[..transmit.size].into()));
+    pair.drive();
+    assert!(matches!(
+        pair.client_conn_mut(client).poll(),
+        Some(Event::ConnectionLost {
+            reason: ConnectionError::ConnectionClosed(close),
+        }) if close.error_code == TransportErrorCode::CONNECTION_REFUSED
+    ));
 }
 
 #[test]
@@ -360,38 +427,47 @@ fn quic_incompatible_vn_rejects_missing_empty_or_wrong_authenticated_v2() {
 #[test]
 fn quic_incompatible_vn_accepts_legacy_v1_without_version_information() {
     let _guard = subscribe();
-    let mut pair = Pair::with_server_versions(&[1], server_config());
-    let mut config = client_config();
-    config.version(QUIC_VERSION_2);
-    let (client, _) = pair.connect_with(config);
-    let params = pair
-        .client_conn_mut(client)
-        .crypto_session()
-        .transport_parameters()
-        .unwrap()
-        .unwrap();
-    assert!(params.version_information.is_none());
+    for mut pair in [
+        Pair::with_server_versions(&[1], server_config()),
+        pair_with_v2_client(v1_only_server()),
+    ] {
+        let mut config = client_config();
+        config.version(QUIC_VERSION_2);
+        let (client, _) = pair.connect_with(config);
+        let params = pair
+            .client_conn_mut(client)
+            .crypto_session()
+            .transport_parameters()
+            .unwrap()
+            .unwrap();
+        assert!(params.version_information.is_none());
+    }
 }
 
 #[test]
 fn quic_version_config_keeps_default_v1_initial() {
     let _guard = subscribe();
+    let default_versions = Arc::new(EndpointConfig::default());
     let mut both_versions = EndpointConfig::default();
     both_versions.supported_versions(vec![QUIC_VERSION_2, 1]);
     let both_versions = Arc::new(both_versions);
-    let legacy = Arc::new(EndpointConfig::default());
-
-    for (client_endpoint, server_endpoint) in [
-        (legacy.clone(), legacy.clone()),
-        (legacy.clone(), both_versions.clone()),
-        (both_versions.clone(), legacy),
-        (both_versions.clone(), both_versions),
+    let default_client = (&default_versions, false);
+    let opt_in_client = (&both_versions, true);
+    let default_server = (&default_versions, [1, QUIC_VERSION_2]);
+    let opt_in_server = (&both_versions, [QUIC_VERSION_2, 1]);
+    for ((client_endpoint, client_supports_v2), (server_endpoint, available)) in [
+        (default_client, default_server),
+        (default_client, opt_in_server),
+        (opt_in_client, default_server),
+        (opt_in_client, opt_in_server),
     ] {
-        let client_supports_v2 = client_endpoint.supported_versions.contains(&QUIC_VERSION_2);
-        let server_supports_v2 = server_endpoint.supported_versions.contains(&QUIC_VERSION_2);
         let mut pair = Pair::new_from_endpoint(
-            Endpoint::new(client_endpoint, None, true),
-            Endpoint::new(server_endpoint, Some(Arc::new(server_config())), true),
+            Endpoint::new(client_endpoint.clone(), None, true),
+            Endpoint::new(
+                server_endpoint.clone(),
+                Some(Arc::new(server_config())),
+                true,
+            ),
         );
         let client = pair.begin_connect(client_config());
         pair.client.drive_outgoing(pair.time);
@@ -415,9 +491,9 @@ fn quic_version_config_keeps_default_v1_initial() {
             .unwrap();
         assert_eq!(
             server_params.version_information,
-            server_supports_v2.then(|| VersionInformation {
+            Some(VersionInformation {
                 chosen: 1,
-                available: vec![QUIC_VERSION_2, 1],
+                available: available.to_vec(),
             })
         );
         assert_eq!(
@@ -431,26 +507,30 @@ fn quic_version_config_keeps_default_v1_initial() {
 }
 
 #[test]
-fn quic_version_config_requires_local_opt_in() {
+fn quic_v2_client_requires_local_opt_in() {
     let _guard = subscribe();
     let mut client = client_config();
     client.version(QUIC_VERSION_2);
-    let mut legacy_client = Endpoint::new(Default::default(), None, true);
-    assert_matches!(
-        legacy_client.connect(
-            Instant::now(),
-            client.clone(),
-            "[::1]:443".parse().unwrap(),
-            "localhost",
-        ),
-        Err(ConnectError::UnsupportedVersion)
-    );
+    for server_config in [None, Some(Arc::new(server_config()))] {
+        let mut client_endpoint = Endpoint::new(Default::default(), server_config, true);
+        assert_matches!(
+            client_endpoint.connect(
+                Instant::now(),
+                client.clone(),
+                "[::1]:443".parse().unwrap(),
+                "localhost",
+            ),
+            Err(ConnectError::UnsupportedVersion)
+        );
+    }
 
-    let mut both_versions = EndpointConfig::default();
-    both_versions.supported_versions(vec![QUIC_VERSION_2]);
+    let mut only_v2 = EndpointConfig::default();
+    only_v2.supported_versions(vec![QUIC_VERSION_2]);
+    let mut only_v1 = EndpointConfig::default();
+    only_v1.supported_versions(vec![1]);
     let mut pair = Pair::new_from_endpoint(
-        Endpoint::new(Arc::new(both_versions), None, true),
-        Endpoint::new(Default::default(), Some(Arc::new(server_config())), true),
+        Endpoint::new(Arc::new(only_v2), None, true),
+        Endpoint::new(Arc::new(only_v1), Some(Arc::new(server_config())), true),
     );
     let client = pair.begin_connect(client);
     pair.drive();
@@ -590,6 +670,50 @@ fn quic_v2_handshake_recovers_from_initial_loss_and_reordering() {
             .chosen,
         QUIC_VERSION_2,
     );
+}
+
+fn pair_with_v2_client(server: ServerConfig) -> Pair {
+    let mut client = EndpointConfig::default();
+    client.supported_versions(vec![1, QUIC_VERSION_2]);
+    Pair::new_from_endpoint(
+        Endpoint::new(Arc::new(client), None, true),
+        Endpoint::new(Default::default(), Some(Arc::new(server)), true),
+    )
+}
+
+fn v1_only_server() -> ServerConfig {
+    struct V1Only(Arc<dyn crypto::ServerConfig>);
+
+    impl crypto::ServerConfig for V1Only {
+        fn initial_keys(
+            &self,
+            version: u32,
+            dst_cid: ConnectionId,
+        ) -> Result<crypto::Keys, crypto::UnsupportedVersion> {
+            if version != 1 {
+                return Err(crypto::UnsupportedVersion);
+            }
+            self.0.initial_keys(version, dst_cid)
+        }
+
+        fn retry_tag(&self, version: u32, dst_cid: ConnectionId, packet: &[u8]) -> [u8; 16] {
+            assert_eq!(version, 1);
+            self.0.retry_tag(version, dst_cid, packet)
+        }
+
+        fn start_session(
+            self: Arc<Self>,
+            version: u32,
+            params: &TransportParameters,
+        ) -> Box<dyn crypto::Session> {
+            assert_eq!(version, 1);
+            self.0.clone().start_session(version, params)
+        }
+    }
+
+    let mut config = server_config();
+    config.crypto = Arc::new(V1Only(config.crypto));
+    config
 }
 
 fn inject_version_negotiation(

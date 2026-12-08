@@ -122,6 +122,19 @@ pub trait ClientConfig: Send + Sync {
 
 /// Server-side configuration for the crypto protocol
 pub trait ServerConfig: Send + Sync {
+    /// Whether QUIC v2 should be enabled for incoming connections with the default endpoint
+    /// configuration.
+    ///
+    /// Implementations returning `true` must support v2 Initial keys, Retry packet integrity,
+    /// and TLS sessions. When using the endpoint defaults, an alternate server configuration
+    /// selected during acceptance must also opt in to handle a v2 connection.
+    /// An explicit [`EndpointConfig::supported_versions`] list takes precedence over this default.
+    ///
+    /// [`EndpointConfig::supported_versions`]: crate::EndpointConfig::supported_versions
+    fn supports_quic_v2(&self) -> bool {
+        false
+    }
+
     /// Create the initial set of keys given the client's initial destination ConnectionId
     fn initial_keys(&self, version: u32, dst_cid: ConnectionId)
     -> Result<Keys, UnsupportedVersion>;

@@ -559,6 +559,10 @@ impl TryFrom<Arc<rustls::ServerConfig>> for QuicServerConfig {
 }
 
 impl crypto::ServerConfig for QuicServerConfig {
+    fn supports_quic_v2(&self) -> bool {
+        true
+    }
+
     fn start_session(
         self: Arc<Self>,
         version: u32,

@@ -35,7 +35,7 @@ use crate::{
         EndpointEvent, EndpointEventInner, IssuedCid,
     },
     token::{IncomingToken, InvalidRetryTokenError, Token, TokenPayload},
-    transport_parameters::{PreferredAddress, TransportParameters},
+    transport_parameters::{PreferredAddress, TransportParameters, VersionInformation},
 };
 
 /// The main entry point to the library
@@ -159,10 +159,11 @@ impl Endpoint {
     ) -> Option<DatagramEvent> {
         // Partially decode packet or short-circuit if unable
         let datagram_len = data.len();
+        let addresses = FourTuple { remote, local_ip };
         let event = match PartialDecode::new(
             data,
             &FixedLengthConnectionIdParser::new(self.local_cid_generator.cid_len()),
-            &self.config.supported_versions,
+            self.config.packet_versions(),
             self.config.grease_quic_bit,
         ) {
             Ok((first_decode, remaining)) => DatagramConnectionEvent {
@@ -177,40 +178,14 @@ impl Endpoint {
                 dst_cid,
                 version,
             }) => {
-                if self.server_config.is_none() {
-                    debug!("dropping packet with unsupported version");
-                    return None;
-                }
-                // RFC 9000 §5.2.2: "Servers MUST drop smaller packets that specify unsupported
-                // versions." Responding to short packets would let a spoofed source elicit a
-                // Version Negotiation packet larger than the datagram that triggered it.
-                if datagram_len < MIN_INITIAL_SIZE as usize {
-                    debug!("dropping short packet with unsupported version");
-                    return None;
-                }
-                trace!("sending version negotiation");
-                // Negotiate versions
-                Header::VersionNegotiate {
-                    random: self.rng.random::<u8>() | 0x40,
-                    src_cid: dst_cid,
-                    dst_cid: src_cid,
-                }
-                .encode(buf);
-                // Grease with a reserved version
-                buf.write::<u32>(match version {
-                    0x0a1a_2a3a => 0x0a1a_2a4a,
-                    _ => 0x0a1a_2a3a,
-                });
-                for &version in &self.config.supported_versions {
-                    buf.write(version);
-                }
-                return Some(DatagramEvent::Response(Transmit {
-                    destination: remote,
-                    ecn: None,
-                    size: buf.len(),
-                    segment_size: None,
-                    src_ip: local_ip,
-                }));
+                return self.version_negotiation(
+                    addresses,
+                    datagram_len,
+                    version,
+                    src_cid,
+                    dst_cid,
+                    buf,
+                );
             }
             Err(e) => {
                 trace!("malformed header: {}", e);
@@ -218,7 +193,6 @@ impl Endpoint {
             }
         };
 
-        let addresses = FourTuple { remote, local_ip };
         let dst_cid = event.first_decode.dst_cid();
 
         if let Some(route_to) = self.index.get(&addresses, &event.first_decode) {
@@ -226,6 +200,13 @@ impl Endpoint {
             match route_to {
                 RouteDatagramTo::Incoming(incoming_idx) => {
                     let incoming_buffer = &mut self.incoming_buffers[incoming_idx];
+                    if event
+                        .first_decode
+                        .version()
+                        .is_some_and(|version| version != incoming_buffer.version)
+                    {
+                        return None;
+                    }
                     let config = &incoming_buffer.server_config;
 
                     if incoming_buffer
@@ -249,9 +230,19 @@ impl Endpoint {
                     ConnectionEvent(ConnectionEventInner::Datagram(event)),
                 )),
             }
-        } else if event.first_decode.initial_header().is_some() {
-            // Potentially create a new connection
-
+        } else if let Some(header) = event.first_decode.initial_header() {
+            // Apply the live server's version policy only to new connections.
+            if header.version == QUIC_VERSION_2 && !self.server_versions().contains(&header.version)
+            {
+                return self.version_negotiation(
+                    addresses,
+                    datagram_len,
+                    header.version,
+                    header.src_cid,
+                    dst_cid,
+                    buf,
+                );
+            }
             self.handle_first_packet(datagram_len, event, addresses, buf)
         } else if event.first_decode.has_long_header() {
             debug!(
@@ -273,6 +264,53 @@ impl Endpoint {
             self.stateless_reset(now, datagram_len, addresses, dst_cid, buf)
                 .map(DatagramEvent::Response)
         }
+    }
+
+    fn version_negotiation(
+        &mut self,
+        addresses: FourTuple,
+        datagram_len: usize,
+        version: u32,
+        src_cid: ConnectionId,
+        dst_cid: ConnectionId,
+        buf: &mut Vec<u8>,
+    ) -> Option<DatagramEvent> {
+        self.server_config.as_ref()?;
+        // RFC 9000 §5.2.2: drop small datagrams with unsupported versions.
+        if datagram_len < MIN_INITIAL_SIZE as usize {
+            debug!("dropping short packet with unsupported version");
+            return None;
+        }
+        trace!("sending version negotiation");
+        Header::VersionNegotiate {
+            random: self.rng.random::<u8>() | 0x40,
+            src_cid: dst_cid,
+            dst_cid: src_cid,
+        }
+        .encode(buf);
+        // Grease with a reserved version.
+        buf.write::<u32>(match version {
+            0x0a1a_2a3a => 0x0a1a_2a4a,
+            _ => 0x0a1a_2a3a,
+        });
+        for &version in self.server_versions() {
+            buf.write(version);
+        }
+        Some(DatagramEvent::Response(Transmit {
+            destination: addresses.remote,
+            ecn: None,
+            size: buf.len(),
+            segment_size: None,
+            src_ip: addresses.local_ip,
+        }))
+    }
+
+    fn server_versions(&self) -> &[u32] {
+        self.config.server_versions(
+            self.server_config
+                .as_ref()
+                .is_some_and(|server| server.crypto.supports_quic_v2()),
+        )
     }
 
     fn stateless_reset(
@@ -351,7 +389,7 @@ impl Endpoint {
         if remote.port() == 0 || remote.ip().is_unspecified() {
             return Err(ConnectError::InvalidRemoteAddress(remote));
         }
-        if !self.config.supported_versions.contains(&config.version) {
+        if !self.config.client_versions().contains(&config.version) {
             return Err(ConnectError::UnsupportedVersion);
         }
 
@@ -368,9 +406,10 @@ impl Endpoint {
             },
             Side::Client,
         );
+        let versions = self.config.client_versions();
         if matches!(config.version, 1 | QUIC_VERSION_2)
-            && self.config.supported_versions.contains(&1)
-            && self.config.supported_versions.contains(&QUIC_VERSION_2)
+            && versions.contains(&1)
+            && versions.contains(&QUIC_VERSION_2)
         {
             self.connections[ch].version_retry = Some(ClientVersionRetry {
                 config,
@@ -439,7 +478,7 @@ impl Endpoint {
             self.local_cid_generator.as_ref(),
             local_cid,
             None,
-            config.version,
+            VersionInformation::for_endpoint(config.version, self.config.client_versions(), false),
             &mut self.rng,
         );
         let tls = config
@@ -613,6 +652,7 @@ impl Endpoint {
 
         let incoming_idx = self.incoming_buffers.insert(IncomingBuffer {
             server_config,
+            version: header.version,
             datagrams: Vec::new(),
             total_bytes: 0,
         });
@@ -686,11 +726,8 @@ impl Endpoint {
             version,
             ..
         } = incoming.packet.header;
-        let server_config = server_config.unwrap_or_else(|| {
-            self.incoming_buffers[incoming.incoming_idx]
-                .server_config
-                .clone()
-        });
+        let initial_config = &self.incoming_buffers[incoming.incoming_idx].server_config;
+        let server_config = server_config.unwrap_or_else(|| initial_config.clone());
 
         if server_config
             .transport
@@ -744,6 +781,23 @@ impl Endpoint {
             }));
         };
 
+        let versions = self.config.server_versions(
+            initial_config.crypto.supports_quic_v2() && server_config.crypto.supports_quic_v2(),
+        );
+        if version == QUIC_VERSION_2
+            && !Arc::ptr_eq(&server_config.crypto, &initial_config.crypto)
+            && (!versions.contains(&version)
+                || server_config.crypto.initial_keys(version, dst_cid).is_err())
+        {
+            return Err(Box::new(AcceptError {
+                cause: TransportError::CONNECTION_REFUSED(
+                    "selected server configuration does not support QUIC v2",
+                )
+                .into(),
+                response: Some(self.refuse(incoming, buf)),
+            }));
+        }
+        let version_information = VersionInformation::for_endpoint(version, versions, true);
         let loc_cid = self.new_cid(RouteDatagramTo::Incoming(incoming.incoming_idx));
         let mut params = TransportParameters::new(
             &server_config.transport,
@@ -751,7 +805,7 @@ impl Endpoint {
             self.local_cid_generator.as_ref(),
             loc_cid,
             Some(&server_config),
-            version,
+            version_information,
             &mut self.rng,
         );
         params.stateless_reset_token = Some(ResetToken::new(&*self.config.reset_key, loc_cid));
@@ -1179,6 +1233,7 @@ impl fmt::Debug for Endpoint {
 /// Buffered Initial and 0-RTT messages for a pending incoming connection
 struct IncomingBuffer {
     server_config: Arc<ServerConfig>,
+    version: u32,
     datagrams: Vec<DatagramConnectionEvent>,
     total_bytes: u64,
 }

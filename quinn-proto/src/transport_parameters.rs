@@ -152,7 +152,7 @@ impl TransportParameters {
         cid_gen: &dyn ConnectionIdGenerator,
         initial_src_cid: ConnectionId,
         server_config: Option<&ServerConfig>,
-        version: u32,
+        version_information: Option<VersionInformation>,
         rng: &mut impl Rng,
     ) -> Self {
         Self {
@@ -179,11 +179,7 @@ impl TransportParameters {
             min_ack_delay: Some(
                 VarInt::from_u64(u64::try_from(TIMER_GRANULARITY.as_micros()).unwrap()).unwrap(),
             ),
-            version_information: VersionInformation::for_endpoint(
-                version,
-                &endpoint_config.supported_versions,
-                server_config.is_some(),
-            ),
+            version_information,
             grease_transport_parameter: Some(ReservedTransportParameter::random(rng)),
             write_order: Some({
                 let mut order = std::array::from_fn(|i| i as u8);
@@ -243,7 +239,7 @@ pub(crate) struct VersionInformation {
 }
 
 impl VersionInformation {
-    fn for_endpoint(chosen: u32, supported: &[u32], server: bool) -> Option<Self> {
+    pub(crate) fn for_endpoint(chosen: u32, supported: &[u32], server: bool) -> Option<Self> {
         if !matches!(chosen, 1 | QUIC_VERSION_2) || !supported.contains(&QUIC_VERSION_2) {
             return None;
         }
