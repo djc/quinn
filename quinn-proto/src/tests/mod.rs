@@ -3364,12 +3364,11 @@ fn stream_credit_advertised_after_single_stream_freed() {
     assert!(pair.client_streams(client_ch).open(Dir::Bi).is_some());
 }
 
-/// Same credit problem, the other way round: the stream is freed before the
-/// peer ever tries to open a ninth stream, so no STREAMS_BLOCKED has been seen
-/// yet when the credit becomes available. Once the peer does report being
-/// blocked, the already-owed credit must go out right away.
+/// Same credit problem, but the peer never reports being blocked: the stream is
+/// freed before the peer tries to open a ninth stream, so the freed credit has
+/// to go out on its own instead of waiting for a STREAMS_BLOCKED report.
 #[test]
-fn stream_credit_advertised_when_blocked_after_stream_freed() {
+fn stream_credit_advertised_without_blocked_report() {
     let _guard = subscribe();
     let server = ServerConfig {
         transport: Arc::new(TransportConfig {
@@ -3419,10 +3418,8 @@ fn stream_credit_advertised_when_blocked_after_stream_freed() {
     let _ = chunks.finalize();
     pair.drive();
 
-    // The ninth stream cannot open until the server advertises the freed credit
-    assert_eq!(pair.client_streams(client_ch).open(Dir::Bi), None);
-    pair.drive();
-    // Reporting blocked must flush the credit that was already owed
+    // The freed stream's credit is advertised as soon as the stream is freed,
+    // even though the peer never reported being blocked, so a ninth stream opens
     assert!(pair.client_streams(client_ch).open(Dir::Bi).is_some());
 }
 

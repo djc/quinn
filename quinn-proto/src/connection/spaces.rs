@@ -373,7 +373,6 @@ impl Retransmits {
             && !(self.data_blocked && streams.can_send_data_blocked())
             && !self.max_stream_id.into_iter().any(|x| x)
             && !self.streams_blocked.into_iter().any(|x| x)
-            && !streams.is_streams_blocked()
             && self.reset_stream.is_empty()
             && self.stop_sending.is_empty()
             && self
