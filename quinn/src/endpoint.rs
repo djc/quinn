@@ -21,7 +21,6 @@ use std::{
 ))]
 use crate::runtime::default_runtime;
 use crate::{
-    Instant,
     runtime::{AsyncUdpSocket, Runtime, UdpSender},
     udp_transmit,
 };
@@ -402,9 +401,8 @@ impl Future for EndpointDriver {
             None => endpoint.driver = Some(cx.waker().clone()),
         }
 
-        let now = endpoint.runtime.now();
         let mut keep_going = false;
-        keep_going |= endpoint.drive_recv(cx, now)?;
+        keep_going |= endpoint.drive_recv(cx)?;
         keep_going |= endpoint.handle_events(cx, &self.0.shared);
 
         if !endpoint.recv_state.incoming.is_empty() {
@@ -567,7 +565,7 @@ pub(crate) struct Shared {
 }
 
 impl State {
-    fn drive_recv(&mut self, cx: &mut Context<'_>, now: Instant) -> Result<bool, io::Error> {
+    fn drive_recv(&mut self, cx: &mut Context<'_>) -> Result<bool, io::Error> {
         let get_time = || self.runtime.now();
         self.recv_state.recv_limiter.start_cycle(get_time);
         if let Some(socket) = &mut self.prev_socket {
@@ -578,7 +576,6 @@ impl State {
                 &mut **socket,
                 &mut self.sender,
                 &*self.runtime,
-                now,
             );
             if poll_res.is_err() {
                 self.prev_socket = None;
@@ -590,7 +587,6 @@ impl State {
             &mut *self.socket,
             &mut self.sender,
             &*self.runtime,
-            now,
         );
         self.recv_state.recv_limiter.finish_cycle(get_time);
         let poll_res = poll_res?;
@@ -902,7 +898,6 @@ impl RecvState {
         socket: &mut dyn AsyncUdpSocket,
         sender: &mut Pin<Box<dyn UdpSender>>,
         runtime: &dyn Runtime,
-        now: Instant,
     ) -> Result<PollProgress, io::Error> {
         let mut received_connection_packet = false;
         let mut metas = [RecvMeta::default(); BATCH_SIZE];
@@ -920,6 +915,8 @@ impl RecvState {
         loop {
             match socket.poll_recv(cx, &mut iovs, &mut metas) {
                 Poll::Ready(Ok(msgs)) => {
+                    // A stale timestamp can predate the send time of an acknowledged packet
+                    let now = runtime.now();
                     self.recv_limiter.record_work(msgs);
                     // Copy the received batch into `datagrams` and split each datagram off as
                     // an owned slice. We can't read directly into `datagrams` and drop
@@ -1041,7 +1038,7 @@ mod tests {
     use udp::Transmit;
 
     use super::*;
-    use crate::runtime::TokioRuntime;
+    use crate::{Instant, runtime::TokioRuntime};
 
     #[test]
     fn endpoint_driver_panic_does_not_abort() {
@@ -1106,7 +1103,6 @@ mod tests {
                         &mut socket,
                         &mut sender,
                         &TokioRuntime,
-                        now,
                     )
                     .unwrap();
                 state.recv_limiter.finish_cycle(|| now);
