@@ -44,8 +44,11 @@ pub struct Bbr {
     min_cwnd: u64,
     prev_in_flight_count: u64,
     exit_probe_rtt_at: Option<Instant>,
-    probe_rtt_last_started_at: Option<Instant>,
     min_rtt: Duration,
+    /// When `min_rtt` was last taken; it expires 10 s later (quiche's `min_rtt_timestamp_`).
+    min_rtt_timestamp: Option<Instant>,
+    /// Set by an ACK that found `min_rtt` expired; ProbeRtt is entered on it.
+    min_rtt_expired: bool,
     exiting_quiescence: bool,
     pacing_rate: u64,
     max_acked_packet_number: u64,
@@ -85,8 +88,9 @@ impl Bbr {
             min_cwnd: calculate_min_window(current_mtu as u64),
             prev_in_flight_count: 0,
             exit_probe_rtt_at: None,
-            probe_rtt_last_started_at: None,
             min_rtt: Default::default(),
+            min_rtt_timestamp: None,
+            min_rtt_expired: false,
             exiting_quiescence: false,
             pacing_rate: 0,
             max_acked_packet_number: 0,
@@ -210,12 +214,13 @@ impl Bbr {
         }
     }
 
+    /// Whether the min RTT sample is more than 10 s old. A connection without one yet has
+    /// nothing to expire: the first sample starts the clock, as in quiche.
     fn is_min_rtt_expired(&self, now: Instant, app_limited: bool) -> bool {
         !app_limited
             && self
-                .probe_rtt_last_started_at
-                .map(|last| now.saturating_duration_since(last) > Duration::from_secs(10))
-                .unwrap_or(true)
+                .min_rtt_timestamp
+                .is_some_and(|taken| now.saturating_duration_since(taken) > K_MIN_RTT_EXPIRY)
     }
 
     fn maybe_enter_or_exit_probe_rtt(
@@ -223,16 +228,14 @@ impl Bbr {
         now: Instant,
         is_round_start: bool,
         bytes_in_flight: u64,
-        app_limited: bool,
     ) {
-        let min_rtt_expired = self.is_min_rtt_expired(now, app_limited);
+        let min_rtt_expired = std::mem::take(&mut self.min_rtt_expired);
         if min_rtt_expired && !self.exiting_quiescence && self.mode != Mode::ProbeRtt {
             self.mode = Mode::ProbeRtt;
             self.pacing_gain = 1.0;
             // Do not decide on the time to exit ProbeRtt until the
             // |bytes_in_flight| is at the target small value.
             self.exit_probe_rtt_at = None;
-            self.probe_rtt_last_started_at = Some(now);
         }
 
         if self.mode == Mode::ProbeRtt {
@@ -408,9 +411,12 @@ impl Controller for Bbr {
         self.max_bandwidth
             .on_ack(now, sent, bytes, self.round_count, app_limited);
         self.acked_bytes += bytes;
-        if self.is_min_rtt_expired(now, app_limited) || self.min_rtt > rtt.min() {
+        let expired = self.is_min_rtt_expired(now, app_limited);
+        if expired || self.min_rtt_timestamp.is_none() || self.min_rtt > rtt.min() {
             self.min_rtt = rtt.min();
+            self.min_rtt_timestamp = Some(now);
         }
+        self.min_rtt_expired |= expired;
     }
 
     fn on_end_acks(
@@ -454,7 +460,7 @@ impl Controller for Bbr {
 
         self.maybe_exit_startup_or_drain(now, in_flight);
 
-        self.maybe_enter_or_exit_probe_rtt(now, is_round_start, in_flight, app_limited);
+        self.maybe_enter_or_exit_probe_rtt(now, is_round_start, in_flight);
 
         // After the model is updated, recalculate the pacing rate and congestion window.
         self.calculate_pacing_rate();
@@ -648,4 +654,83 @@ const K_ROUND_TRIPS_WITHOUT_GROWTH_BEFORE_EXITING_STARTUP: u8 = 3;
 const K_MAX_INITIAL_CONGESTION_WINDOW: u64 = 200;
 
 const PROBE_RTT_BASED_ON_BDP: bool = true;
+// How long a min RTT sample stands before ProbeRtt measures it again.
+const K_MIN_RTT_EXPIRY: Duration = Duration::from_secs(10);
 const DRAIN_TO_TARGET: bool = true;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A path with no bottleneck: each round sends a burst of packets, and one ACK batch
+    /// acks all of them a round trip later. As a connection does, it updates its
+    /// `RttEstimator` after BBR has seen the ACK.
+    struct Path {
+        bbr: Bbr,
+        rtt: RttEstimator,
+        start: Instant,
+        now: Instant,
+        pn: u64,
+    }
+
+    impl Path {
+        fn new() -> Self {
+            let start = Instant::now();
+            Self {
+                bbr: Bbr::new(Arc::new(BbrConfig::default()), 1200),
+                rtt: RttEstimator::new(Duration::from_millis(333)),
+                start,
+                now: start,
+                pn: 0,
+            }
+        }
+
+        /// Sends `packets` packets of 1200 bytes and acks them `rtt` later.
+        fn round(&mut self, packets: u64, rtt: Duration, app_limited: bool) {
+            let sent = self.now;
+            for _ in 0..packets {
+                self.bbr.on_sent(sent, 1200, self.pn);
+                self.pn += 1;
+            }
+            self.now += rtt;
+            for _ in 0..packets {
+                self.bbr
+                    .on_ack(self.now, sent, 1200, app_limited, &self.rtt);
+            }
+            self.bbr
+                .on_end_acks(self.now, 0, app_limited, Some(self.pn - 1));
+            self.rtt.update(Duration::ZERO, rtt);
+        }
+
+        fn elapsed(&self) -> Duration {
+            self.now - self.start
+        }
+    }
+
+    #[test]
+    fn the_first_ack_does_not_enter_probe_rtt() {
+        // With no min RTT sample yet, there is nothing to expire: the connection starts in
+        // Startup and stays there, its window growing.
+        let mut path = Path::new();
+        path.round(10, Duration::from_millis(50), false);
+        assert!(path.bbr.mode == Mode::Startup, "{:?}", path.bbr.mode);
+        assert!(path.bbr.window() >= path.bbr.init_cwnd);
+    }
+
+    #[test]
+    fn probe_rtt_comes_when_the_min_rtt_is_10_s_old() {
+        let mut path = Path::new();
+        let mut first_probe_rtt = None;
+        while path.elapsed() < Duration::from_secs(12) {
+            path.round(10, Duration::from_millis(50), false);
+            if path.bbr.mode == Mode::ProbeRtt {
+                first_probe_rtt.get_or_insert(path.elapsed());
+            }
+        }
+        let at = first_probe_rtt.expect("ProbeRtt within 12 s");
+        assert!(
+            at > K_MIN_RTT_EXPIRY && at <= K_MIN_RTT_EXPIRY + Duration::from_millis(200),
+            "first ProbeRtt at {at:?}"
+        );
+    }
+}
