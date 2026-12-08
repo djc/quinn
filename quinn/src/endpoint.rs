@@ -18,7 +18,6 @@ use std::{
 #[cfg(all(not(wasm_browser), any(feature = "aws-lc-rs", feature = "ring")))]
 use crate::runtime::default_runtime;
 use crate::{
-    Instant,
     runtime::{AsyncUdpSocket, Runtime},
     udp_transmit,
 };
@@ -372,9 +371,8 @@ impl Future for EndpointDriver {
             endpoint.driver = Some(cx.waker().clone());
         }
 
-        let now = endpoint.runtime.now();
         let mut keep_going = false;
-        keep_going |= endpoint.drive_recv(cx, now)?;
+        keep_going |= endpoint.drive_recv(cx)?;
         keep_going |= endpoint.handle_events(cx, &self.0.shared);
 
         if !endpoint.recv_state.incoming.is_empty() {
@@ -533,21 +531,21 @@ pub(crate) struct Shared {
 }
 
 impl State {
-    fn drive_recv(&mut self, cx: &mut Context, now: Instant) -> Result<bool, io::Error> {
+    fn drive_recv(&mut self, cx: &mut Context) -> Result<bool, io::Error> {
         let get_time = || self.runtime.now();
         self.recv_state.recv_limiter.start_cycle(get_time);
         if let Some(socket) = &self.prev_socket {
             // We don't care about the `PollProgress` from old sockets.
             let poll_res =
                 self.recv_state
-                    .poll_socket(cx, &mut self.inner, &**socket, &*self.runtime, now);
+                    .poll_socket(cx, &mut self.inner, &**socket, &*self.runtime);
             if poll_res.is_err() {
                 self.prev_socket = None;
             }
         };
         let poll_res =
             self.recv_state
-                .poll_socket(cx, &mut self.inner, &*self.socket, &*self.runtime, now);
+                .poll_socket(cx, &mut self.inner, &*self.socket, &*self.runtime);
         self.recv_state.recv_limiter.finish_cycle(get_time);
         let poll_res = poll_res?;
         if poll_res.received_connection_packet {
@@ -827,7 +825,6 @@ impl RecvState {
         endpoint: &mut proto::Endpoint,
         socket: &dyn AsyncUdpSocket,
         runtime: &dyn Runtime,
-        now: Instant,
     ) -> Result<PollProgress, io::Error> {
         let mut received_connection_packet = false;
         let mut metas = [RecvMeta::default(); BATCH_SIZE];
@@ -845,6 +842,8 @@ impl RecvState {
         loop {
             match socket.poll_recv(cx, &mut iovs, &mut metas) {
                 Poll::Ready(Ok(msgs)) => {
+                    // A stale timestamp can predate the send time of an acknowledged packet
+                    let now = runtime.now();
                     self.recv_limiter.record_work(msgs);
                     for (meta, buf) in metas.iter().zip(iovs.iter()).take(msgs) {
                         let mut data: BytesMut = buf[0..meta.len].into();
@@ -942,7 +941,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::{UdpPoller, runtime::TokioRuntime};
+    use crate::{Instant, UdpPoller, runtime::TokioRuntime};
 
     #[test]
     fn endpoint_driver_panic_does_not_abort() {
@@ -992,7 +991,7 @@ mod tests {
         for (remaining, keep_going) in [(3, true), (1, true), (0, false)] {
             state.recv_limiter.start_cycle(|| now);
             let progress = state
-                .poll_socket(&mut cx, &mut endpoint, &socket, &TokioRuntime, now)
+                .poll_socket(&mut cx, &mut endpoint, &socket, &TokioRuntime)
                 .unwrap();
             state.recv_limiter.finish_cycle(|| now);
             assert_eq!(*socket.remaining.lock().unwrap(), remaining);
