@@ -2468,6 +2468,7 @@ impl Connection {
         dst_cid: ConnectionId,
         versions: &[u8],
     ) -> Result<(), ConnectionError> {
+        let (versions, remainder) = versions.as_chunks::<4>();
         if !self.side.is_client()
             || !matches!(&self.state, State::Handshake(state) if !state.rem_cid_set)
             || self.retry_src_cid.is_some()
@@ -2476,15 +2477,12 @@ impl Connection {
             || dst_cid != self.handshake_cid
             || src_cid != self.initial_dst_cid
             || versions.is_empty()
-            || !versions.len().is_multiple_of(4)
+            || !remainder.is_empty()
         {
             return Ok(());
         }
 
-        let offered = |version: u32| {
-            let version = version.to_be_bytes();
-            versions.chunks_exact(4).any(|bytes| bytes == version)
-        };
+        let offered = |version: u32| versions.contains(&version.to_be_bytes());
         if offered(self.version) {
             return Ok(());
         }
