@@ -43,7 +43,7 @@ pub struct EndpointConfig {
     /// Create a cid generator for local cid in Endpoint struct
     pub(crate) connection_id_generator_factory:
         Arc<dyn Fn() -> Box<dyn ConnectionIdGenerator> + Send + Sync>,
-    pub(crate) supported_versions: Option<Vec<u32>>,
+    pub(crate) supported_versions_override: Option<Vec<u32>>,
     pub(crate) grease_quic_bit: bool,
     /// Minimum interval between outgoing stateless reset packets
     pub(crate) min_reset_interval: Duration,
@@ -60,7 +60,7 @@ impl EndpointConfig {
             reset_key,
             max_udp_payload_size: (1500u32 - 28).into(), // Ethernet MTU minus IP + UDP headers
             connection_id_generator_factory: Arc::new(cid_factory),
-            supported_versions: None,
+            supported_versions_override: None,
             grease_quic_bit: true,
             min_reset_interval: Duration::from_millis(20),
             rng_seed: None,
@@ -130,7 +130,7 @@ impl EndpointConfig {
     /// if the alternative is in this list. [`ClientConfig::version`] selects the first Initial's
     /// version.
     pub fn supported_versions(&mut self, supported_versions: Vec<u32>) -> &mut Self {
-        self.supported_versions = Some(supported_versions);
+        self.supported_versions_override = Some(supported_versions);
         self
     }
 
@@ -171,14 +171,14 @@ impl EndpointConfig {
     }
 
     pub(crate) fn client_versions(&self) -> &[u32] {
-        self.supported_versions
+        self.supported_versions_override
             .as_deref()
             .unwrap_or(DEFAULT_SUPPORTED_VERSIONS)
     }
 
-    /// Include v2 when parsing packets for connections admitted by a previous server config.
+    /// Versions whose headers can be parsed before routing packets by connection ID.
     pub(crate) fn packet_versions(&self) -> &[u32] {
-        self.supported_versions
+        self.supported_versions_override
             .as_deref()
             .unwrap_or(DEFAULT_SERVER_VERSIONS)
     }
@@ -198,7 +198,10 @@ impl fmt::Debug for EndpointConfig {
             // reset_key not debug
             .field("max_udp_payload_size", &self.max_udp_payload_size)
             // cid_generator_factory not debug
-            .field("supported_versions", &self.supported_versions)
+            .field(
+                "supported_versions_override",
+                &self.supported_versions_override,
+            )
             .field("grease_quic_bit", &self.grease_quic_bit)
             .field("rng_seed", &self.rng_seed)
             .finish_non_exhaustive()

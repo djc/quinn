@@ -478,7 +478,11 @@ impl Endpoint {
             self.local_cid_generator.as_ref(),
             local_cid,
             None,
-            VersionInformation::for_endpoint(config.version, self.config.client_versions(), false),
+            VersionInformation::for_endpoint(
+                config.version,
+                self.config.client_versions(),
+                Side::Client,
+            ),
             &mut self.rng,
         );
         let tls = config
@@ -797,7 +801,7 @@ impl Endpoint {
                 response: Some(self.refuse(incoming, buf)),
             }));
         }
-        let version_information = VersionInformation::for_endpoint(version, versions, true);
+        let version_information = VersionInformation::for_endpoint(version, versions, Side::Server);
         let loc_cid = self.new_cid(RouteDatagramTo::Incoming(incoming.incoming_idx));
         let mut params = TransportParameters::new(
             &server_config.transport,

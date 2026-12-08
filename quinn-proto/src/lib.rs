@@ -165,10 +165,7 @@ pub const QUIC_VERSION_2: u32 = 0x6b33_43cf;
 /// The QUIC protocol versions enabled by default for outgoing connections.
 ///
 /// Servers with a v2-capable crypto configuration also accept QUIC v2 by default.
-pub const DEFAULT_SUPPORTED_VERSIONS: &[u32] = DEFAULT_SERVER_VERSIONS.split_last().unwrap().1;
-
-// Keep QUIC v2 last so the client defaults can share this list.
-const DEFAULT_SERVER_VERSIONS: &[u32] = &[
+pub const DEFAULT_SUPPORTED_VERSIONS: &[u32] = &[
     0x00000001,
     0xff00_001d,
     0xff00_001e,
@@ -176,8 +173,14 @@ const DEFAULT_SERVER_VERSIONS: &[u32] = &[
     0xff00_0020,
     0xff00_0021,
     0xff00_0022,
-    QUIC_VERSION_2,
 ];
+
+const DEFAULT_SERVER_VERSIONS: &[u32] = &{
+    let mut versions = [QUIC_VERSION_2; DEFAULT_SUPPORTED_VERSIONS.len() + 1];
+    let (client_defaults, _) = versions.split_at_mut(DEFAULT_SUPPORTED_VERSIONS.len());
+    client_defaults.copy_from_slice(DEFAULT_SUPPORTED_VERSIONS);
+    versions
+};
 
 /// Whether an endpoint was the initiator of a connection
 #[cfg_attr(feature = "arbitrary", derive(Arbitrary))]

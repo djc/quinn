@@ -239,12 +239,12 @@ pub(crate) struct VersionInformation {
 }
 
 impl VersionInformation {
-    pub(crate) fn for_endpoint(chosen: u32, supported: &[u32], server: bool) -> Option<Self> {
+    pub(crate) fn for_endpoint(chosen: u32, supported: &[u32], side: Side) -> Option<Self> {
         if !matches!(chosen, 1 | QUIC_VERSION_2) || !supported.contains(&QUIC_VERSION_2) {
             return None;
         }
 
-        let available = if server {
+        let available = if side.is_server() {
             supported
                 .iter()
                 .copied()

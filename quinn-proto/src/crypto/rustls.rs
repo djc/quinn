@@ -24,9 +24,6 @@ use crate::{
     transport_parameters::TransportParameters,
 };
 
-#[cfg(test)]
-mod tests;
-
 impl From<Side> for rustls::Side {
     fn from(s: Side) -> Self {
         match s {
@@ -732,3 +729,6 @@ fn interpret_version(version: u32) -> Result<Version, UnsupportedVersion> {
         _ => Err(UnsupportedVersion),
     }
 }
+
+#[cfg(test)]
+mod tests;
