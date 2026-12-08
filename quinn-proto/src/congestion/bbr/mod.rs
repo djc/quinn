@@ -263,7 +263,8 @@ impl Bbr {
 
     fn get_target_cwnd(&self, gain: f32) -> u64 {
         let bw = self.max_bandwidth.get_estimate();
-        let bdp = self.min_rtt.as_micros() as u64 * bw;
+        let rtt = self.min_rtt.max(self.config.min_bdp_rtt);
+        let bdp = rtt.as_micros() as u64 * bw;
         let bdpf = bdp as f64;
         let cwnd = ((gain as f64 * bdpf) / 1_000_000f64) as u64;
         // BDP estimate will be zero if no bandwidth samples are available yet.
@@ -520,6 +521,7 @@ impl Controller for Bbr {
 #[derive(Debug, Clone)]
 pub struct BbrConfig {
     initial_window: u64,
+    min_bdp_rtt: Duration,
 }
 
 impl BbrConfig {
@@ -530,12 +532,28 @@ impl BbrConfig {
         self.initial_window = value;
         self
     }
+
+    /// Lower bound on the RTT used to size the congestion window from the
+    /// bandwidth estimate (`cwnd = gain * bandwidth * max(min_rtt, floor)`).
+    ///
+    /// On sub-millisecond paths, such as loopback or a LAN, `min_rtt` can be
+    /// a few tens of microseconds. The resulting window of a few tens of KB
+    /// cannot cover the sender's own queueing and the peer's ACK delay, so a
+    /// bulk sender stays far below the link rate. A floor of about 1 ms
+    /// avoids that and has no effect on paths with a larger RTT.
+    ///
+    /// Default: zero (no floor).
+    pub fn min_bdp_rtt(&mut self, value: Duration) -> &mut Self {
+        self.min_bdp_rtt = value;
+        self
+    }
 }
 
 impl Default for BbrConfig {
     fn default() -> Self {
         Self {
             initial_window: K_MAX_INITIAL_CONGESTION_WINDOW * BASE_DATAGRAM_SIZE,
+            min_bdp_rtt: Duration::ZERO,
         }
     }
 }
@@ -674,5 +692,37 @@ mod tests {
             .on_ack(start + interval * 3, start + interval, 1200, 0, false);
 
         assert_eq!(bbr.metrics().bandwidth_estimate, Some(960_000));
+    }
+
+    #[test]
+    fn min_bdp_rtt_floors_target_window() {
+        let mut config = BbrConfig::default();
+        config.min_bdp_rtt(Duration::from_millis(1));
+        let mut bbr = Bbr::new(Arc::new(config), 1200);
+        bbr.min_rtt = Duration::from_micros(30);
+
+        // 120 KB sent and acknowledged per millisecond: 120 MB/s.
+        let start = Instant::now();
+        let interval = Duration::from_millis(1);
+        bbr.max_bandwidth.on_sent(start, 120_000);
+        bbr.max_bandwidth.on_sent(start + interval, 120_000);
+        bbr.max_bandwidth
+            .on_ack(start + interval * 2, start, 120_000, 0, false);
+        bbr.max_bandwidth.on_sent(start + interval * 2, 120_000);
+        bbr.max_bandwidth
+            .on_ack(start + interval * 3, start + interval, 120_000, 0, false);
+        let bw = bbr.max_bandwidth.get_estimate();
+        assert_eq!(bw, 120_000_000);
+
+        // Sized from the 1 ms floor, not the 30 us `min_rtt`.
+        let expected = 2 * bw * 1_000 / 1_000_000;
+        assert!(expected > bbr.min_cwnd);
+        assert_eq!(bbr.get_target_cwnd(2.0), expected);
+
+        // Without a floor the same estimate yields the minimum window.
+        let mut bbr_unfloored = Bbr::new(Arc::new(BbrConfig::default()), 1200);
+        bbr_unfloored.min_rtt = bbr.min_rtt;
+        bbr_unfloored.max_bandwidth = bbr.max_bandwidth.clone();
+        assert!(bbr_unfloored.get_target_cwnd(2.0) < expected);
     }
 }
