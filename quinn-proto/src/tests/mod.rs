@@ -872,6 +872,47 @@ fn full_initial_window() {
 }
 
 #[test]
+fn slow_start_grows_after_full_flight() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (client_ch, _) = pair.connect();
+    let window = pair.client_conn_mut(client_ch).stats().path.cwnd;
+
+    // Send everything before the first ACK arrives, leaving the window partly empty
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    let data = vec![42; window as usize * 3 / 4];
+    pair.client_send(client_ch, s).write(&data).unwrap();
+    pair.drive();
+    assert!(pair.client_conn_mut(client_ch).stats().path.cwnd > window);
+}
+
+#[test]
+fn slow_start_does_not_outgrow_small_flight() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (client_ch, _) = pair.connect();
+    let window = pair.client_conn_mut(client_ch).stats().path.cwnd;
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    let data = vec![42; 2 * window as usize];
+    pair.client_send(client_ch, s).write(&data).unwrap();
+
+    // Stop polling early, like a sender that's short on CPU time
+    let mut buf = Vec::new();
+    let now = pair.time;
+    let transmit = pair
+        .client_conn_mut(client_ch)
+        .poll_transmit(now, 2, &mut buf)
+        .unwrap();
+    for datagram in buf.chunks(transmit.segment_size.unwrap()) {
+        pair.server.inbound.push_back((now, None, datagram.into()));
+    }
+    pair.drive_server();
+    assert!(!pair.client.inbound.is_empty());
+    pair.drive_client();
+    assert_eq!(pair.client_conn_mut(client_ch).stats().path.cwnd, window);
+}
+
+#[test]
 fn high_latency_handshake() {
     let _guard = subscribe();
     let mut pair = Pair::default();

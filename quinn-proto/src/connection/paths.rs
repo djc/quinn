@@ -173,6 +173,14 @@ impl PathData {
         self.mtud.current_mtu()
     }
 
+    /// Whether the congestion controller reports being in slow start
+    pub(super) fn in_slow_start(&self) -> bool {
+        let metrics = self.congestion.metrics();
+        metrics
+            .ssthresh
+            .is_some_and(|ssthresh| metrics.congestion_window < ssthresh)
+    }
+
     /// Account for transmission of `packet` with number `pn` in `space`
     pub(super) fn sent(&mut self, pn: u64, packet: SentPacket, space: &mut PacketSpace) {
         self.in_flight.insert(&packet);
