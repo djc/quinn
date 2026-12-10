@@ -860,9 +860,12 @@ impl StreamsState {
         let mut queued = false;
         for dir in Dir::iter() {
             let diff = self.max_remote[dir as usize] - self.sent_max_remote[dir as usize];
-            // To reduce traffic, only announce updates if at least 1/8 of the flow control window
-            // has been consumed.
-            if diff > self.max_concurrent_remote_count[dir as usize] / 8 {
+            // A freed stream leaves credit the peer may be waiting on. The receiver can't
+            // tell from local state whether the peer has used up its credit -- it only learns
+            // of a peer-opened stream when it sees a frame for it -- so any unadvertised
+            // credit goes out right away instead of waiting for a batch to accumulate.
+            // Waiting would risk stalling the peer indefinitely when the window is small.
+            if diff > 0 {
                 pending.max_stream_id[dir as usize] = true;
                 queued = true;
             }
