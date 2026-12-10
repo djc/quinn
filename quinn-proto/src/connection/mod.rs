@@ -981,6 +981,15 @@ impl Connection {
 
         self.app_limited = buf.is_empty() && !congestion_blocked;
 
+        // Record the pause even when the last transmit carried data. Resuming a burst
+        // can clear the ACK-time flag before any further ACKs are received.
+        let in_flight = self.path.in_flight.bytes;
+        let app_limited = in_flight == 0
+            || (!congestion_blocked
+                && space_idx == spaces.len()
+                && in_flight + u64::from(self.path.current_mtu()) <= self.path.congestion.window());
+        self.path.congestion.on_app_limited(now, app_limited);
+
         // Send MTU probe if necessary. Only probe validated paths: probes bypass the
         // anti-amplification check above, and until a migrated path is validated, its budget is
         // needed for PATH_CHALLENGE.
@@ -1691,7 +1700,6 @@ impl Connection {
     // Not timing-aware, so it's safe to call this for inferred acks, such as arise from
     // high-latency handshakes
     fn on_packet_acked(&mut self, now: Instant, info: SentPacket) {
-        self.remove_in_flight(&info);
         if info.ack_eliciting && self.path.challenge.is_none() {
             // Only pass ACKs to the congestion controller if we are not validating the current
             // path, so as to ignore any ACKs from older paths still coming in.
@@ -1703,6 +1711,9 @@ impl Connection {
                 &self.path.rtt,
             );
         }
+
+        // The last ACK can grow the window before the path becomes idle.
+        self.remove_in_flight(now, &info);
 
         // Update state for confirmed delivery of frames
         if let Some(retransmits) = info.retransmits.get() {
@@ -1871,7 +1882,7 @@ impl Connection {
 
                 let in_flight = self.path.is_in_flight(&info);
                 lost_ack_eliciting |= in_flight;
-                self.remove_in_flight(&info);
+                self.remove_in_flight(now, &info);
                 for frame in info.stream_frames {
                     self.streams.retransmit(frame);
                 }
@@ -1912,7 +1923,7 @@ impl Connection {
         // Handle a lost MTU probe
         if let Some(packet) = lost_mtu_probe {
             let info = self.spaces[SpaceId::Data].take(packet).unwrap(); // safe: lost_mtu_probe is omitted from lost_packets, and therefore must not have been removed yet
-            self.remove_in_flight(&info);
+            self.remove_in_flight(now, &info);
             self.path.mtud.on_probe_lost();
             self.stats.path.lost_plpmtud_probes += 1;
         }
@@ -2319,7 +2330,7 @@ impl Connection {
         space.loss_time = None;
         let sent_packets = mem::take(&mut space.sent_packets);
         for packet in sent_packets.into_values() {
-            self.remove_in_flight(&packet);
+            self.remove_in_flight(now, &packet);
         }
         self.set_loss_detection_timer(now)
     }
@@ -2716,7 +2727,7 @@ impl Connection {
                 // Retransmit all 0-RTT data
                 let zero_rtt = mem::take(&mut self.spaces[SpaceId::Data].sent_packets);
                 for info in zero_rtt.into_values() {
-                    self.remove_in_flight(&info);
+                    self.remove_in_flight(now, &info);
                     self.spaces[SpaceId::Data].pending |= info.retransmits;
                 }
                 self.streams.retransmit_all_for_0rtt();
@@ -2780,7 +2791,7 @@ impl Connection {
                             let sent_packets =
                                 mem::take(&mut self.spaces[SpaceId::Data].sent_packets);
                             for packet in sent_packets.into_values() {
-                                self.remove_in_flight(&packet);
+                                self.remove_in_flight(now, &packet);
                             }
                         } else {
                             self.accepted_0rtt = true;
@@ -3927,13 +3938,13 @@ impl Connection {
     }
 
     /// Update counters to account for a packet becoming acknowledged, lost, or abandoned
-    fn remove_in_flight(&mut self, packet: &SentPacket) {
+    fn remove_in_flight(&mut self, now: Instant, packet: &SentPacket) {
         // Visit known paths from newest to oldest to find the one `packet` was sent on
         for path in [&mut self.path]
             .into_iter()
             .chain(self.prev_path.as_mut().map(|(_, data)| data))
         {
-            if path.remove_in_flight(packet) {
+            if path.remove_in_flight(now, packet) {
                 return;
             }
         }

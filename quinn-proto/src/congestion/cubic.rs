@@ -1,6 +1,6 @@
 use std::any::Any;
-use std::cmp;
 use std::sync::Arc;
+use std::{cmp, mem};
 
 use super::{BASE_DATAGRAM_SIZE, Controller, ControllerFactory};
 use crate::connection::RttEstimator;
@@ -40,6 +40,9 @@ pub(super) struct State {
     /// The time when QUIC first detects a loss, causing it to enter recovery. When a packet sent
     /// after this time is acknowledged, QUIC exits recovery.
     recovery_start_time: Option<Instant>,
+
+    /// Origin of the cubic growth curve, shifted forward to exclude app-limited time.
+    ca_start_time: Option<Instant>,
 }
 
 /// CUBIC Functions.
@@ -79,6 +82,14 @@ pub struct Cubic {
     state: State,
     /// Copy of the controller state to restore when a spurious congestion event is detected.
     pre_congestion_state: Option<State>,
+    app_limited: AppLimited,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum AppLimited {
+    Unknown,
+    Active,
+    Since(Instant),
 }
 
 impl Cubic {
@@ -92,6 +103,7 @@ impl Cubic {
             },
             current_mtu: current_mtu as u64,
             pre_congestion_state: None,
+            app_limited: AppLimited::Unknown,
             config,
         }
     }
@@ -102,6 +114,27 @@ impl Cubic {
 }
 
 impl Controller for Cubic {
+    fn on_app_limited(&mut self, now: Instant, app_limited: bool) {
+        if app_limited {
+            if !matches!(self.app_limited, AppLimited::Since(_)) {
+                self.app_limited = AppLimited::Since(now);
+            }
+            return;
+        }
+
+        let AppLimited::Since(start) = mem::replace(&mut self.app_limited, AppLimited::Active)
+        else {
+            return;
+        };
+        // RFC 9438 §5.8: exclude app-limited time from the cubic growth curve.
+        // A congestion event may have started a new epoch during the pause.
+        for state in std::iter::once(&mut self.state).chain(self.pre_congestion_state.as_mut()) {
+            if let Some(epoch) = &mut state.ca_start_time {
+                *epoch += now.saturating_duration_since(start.max(*epoch));
+            }
+        }
+    }
+
     fn on_ack(
         &mut self,
         now: Instant,
@@ -110,6 +143,12 @@ impl Controller for Cubic {
         app_limited: bool,
         rtt: &RttEstimator,
     ) {
+        // Direct users of the controller may only supply the ACK-time flag.
+        let app_limited = match self.app_limited {
+            AppLimited::Unknown => app_limited,
+            AppLimited::Active => false,
+            AppLimited::Since(_) => true,
+        };
         if app_limited
             || self
                 .state
@@ -125,22 +164,19 @@ impl Controller for Cubic {
             self.state.window += bytes;
         } else {
             // Congestion avoidance.
-            let ca_start_time;
-
-            match self.state.recovery_start_time {
-                Some(t) => ca_start_time = t,
+            let ca_start_time = match self.state.ca_start_time {
+                Some(t) => t,
                 None => {
-                    // When we come here without congestion_event() triggered,
-                    // initialize congestion_recovery_start_time, w_max and k.
-                    ca_start_time = now;
+                    // Entering congestion avoidance from slow start.
+                    self.state.ca_start_time = Some(now);
                     self.state.recovery_start_time = Some(now);
-
                     self.state.w_max = self.state.window as f64;
                     self.state.k = 0.0;
+                    now
                 }
-            }
+            };
 
-            let t = now - ca_start_time;
+            let t = now.saturating_duration_since(ca_start_time);
 
             // w_cubic(t + rtt)
             let w_cubic = self.state.w_cubic(t + rtt.get(), self.current_mtu);
@@ -205,6 +241,7 @@ impl Controller for Cubic {
         }
 
         self.state.recovery_start_time = Some(now);
+        self.state.ca_start_time = Some(now);
         let window = self.state.window as f64;
 
         // Fast convergence lowers W_max first; the 0.7 loss reduction still
@@ -228,6 +265,7 @@ impl Controller for Cubic {
             // applied above; RFC 9438 §4.8 (Timeout) requires no further reduction of ssthresh,
             // only cwnd lowered to the minimum window.
             self.state.recovery_start_time = None;
+            self.state.ca_start_time = None;
             self.state.w_max = self.state.window as f64;
 
             self.state.cwnd_inc = 0;
@@ -355,6 +393,7 @@ mod tests {
         // Put CUBIC directly into congestion avoidance.
         cubic.state.ssthresh = cubic.state.window;
         cubic.state.recovery_start_time = Some(now);
+        cubic.state.ca_start_time = Some(now);
         cubic.state.w_max = cubic.state.window as f64;
 
         // Simulate accumulated credit from earlier ACKs. One ACK may only grow
@@ -386,6 +425,7 @@ mod tests {
         // Put CUBIC directly into congestion avoidance.
         cubic.state.ssthresh = cubic.state.window;
         cubic.state.recovery_start_time = Some(now);
+        cubic.state.ca_start_time = Some(now);
         let window = cubic.state.window;
 
         // After ten days without a congestion event, w_cubic exceeds u64::MAX.
@@ -394,5 +434,122 @@ mod tests {
         cubic.on_ack(later, later, BASE_DATAGRAM_SIZE, false, &rtt);
 
         assert_eq!(cubic.state.window, window + BASE_DATAGRAM_SIZE);
+    }
+
+    #[test]
+    fn app_limited_gaps_preserve_congestion_avoidance_growth() {
+        let start = Instant::now();
+        let rtt = RttEstimator::new(Duration::from_millis(50));
+        let mut continuous = Cubic::new(Arc::default(), start, BASE_DATAGRAM_SIZE as u16);
+        continuous.on_congestion_event(start, start, false, false, 0);
+        let mut intermittent = continuous.clone();
+        let initial_window = continuous.window();
+        let mut now = start + Duration::from_secs(1);
+        let mut paused_time = Duration::ZERO;
+
+        for gap in [
+            Duration::from_secs(60),
+            Duration::ZERO,
+            Duration::from_secs(30),
+        ] {
+            let pause_start = now + paused_time;
+            intermittent.on_app_limited(pause_start, true);
+            intermittent.on_app_limited(pause_start + gap / 2, true);
+            // A packet from before the pause can still be in flight. It must not grow the
+            // window during the pause even if the ACK-time flag is false.
+            let credit = intermittent.state.cwnd_inc;
+            intermittent.on_ack(
+                pause_start + gap / 2,
+                pause_start,
+                BASE_DATAGRAM_SIZE,
+                false,
+                &rtt,
+            );
+            assert_eq!(intermittent.state.cwnd_inc, credit);
+            assert_eq!(intermittent.window(), continuous.window());
+
+            paused_time += gap;
+            intermittent.on_app_limited(now + paused_time, false);
+            assert_eq!(intermittent.state.ca_start_time, Some(start + paused_time));
+            assert_eq!(intermittent.state.recovery_start_time, Some(start));
+
+            // A fresh burst begins before the ACKs from earlier sends arrive.
+            for _ in 0..10 {
+                let ack = now + rtt.get();
+                continuous.on_ack(ack, now, BASE_DATAGRAM_SIZE, false, &rtt);
+                intermittent.on_ack(
+                    ack + paused_time,
+                    now + paused_time,
+                    BASE_DATAGRAM_SIZE,
+                    false,
+                    &rtt,
+                );
+                assert_eq!(intermittent.window(), continuous.window());
+                assert_eq!(intermittent.state.cwnd_inc, continuous.state.cwnd_inc);
+                now = ack;
+            }
+        }
+        assert!(continuous.window() > initial_window);
+    }
+
+    #[test]
+    fn congestion_event_during_app_limited_gap_starts_a_new_epoch() {
+        let start = Instant::now();
+        let mut cubic = Cubic::new(Arc::default(), start, BASE_DATAGRAM_SIZE as u16);
+        cubic.on_congestion_event(start, start, false, false, 0);
+        let pause_start = start + Duration::from_secs(1);
+        cubic.on_app_limited(pause_start, true);
+
+        let event = start + Duration::from_secs(2);
+        cubic.on_congestion_event(event, pause_start, false, false, 0);
+        let resume = start + Duration::from_secs(4);
+        cubic.on_app_limited(resume, false);
+        assert_eq!(cubic.state.ca_start_time, Some(resume));
+        assert_eq!(cubic.state.recovery_start_time, Some(event));
+
+        let rtt = RttEstimator::new(Duration::from_millis(50));
+        cubic.on_ack(resume, event, BASE_DATAGRAM_SIZE, false, &rtt);
+        assert_eq!(cubic.state.cwnd_inc, 0);
+        let ack = resume + 3 * rtt.get();
+        cubic.on_ack(ack, resume, BASE_DATAGRAM_SIZE, false, &rtt);
+        assert!(cubic.state.cwnd_inc > 0);
+
+        cubic.on_spurious_congestion_event();
+        assert_eq!(
+            cubic.state.ca_start_time,
+            Some(start + (resume - pause_start))
+        );
+        assert_eq!(cubic.state.recovery_start_time, Some(start));
+
+        let next_event = ack + rtt.get();
+        cubic.on_congestion_event(next_event, resume, false, false, 0);
+        assert_eq!(cubic.state.ca_start_time, Some(next_event));
+        assert_eq!(cubic.state.recovery_start_time, Some(next_event));
+    }
+
+    #[test]
+    fn app_limited_gap_in_slow_start_does_not_create_an_epoch() {
+        let start = Instant::now();
+        let rtt = RttEstimator::new(Duration::from_millis(50));
+        let mut cubic = Cubic::new(Arc::default(), start, BASE_DATAGRAM_SIZE as u16);
+        let initial_window = cubic.window();
+        let pause_start = start + rtt.get();
+        cubic.on_app_limited(pause_start, true);
+        let resume = start + Duration::from_secs(60);
+        cubic.on_app_limited(resume, false);
+        cubic.on_ack(resume + rtt.get(), resume, BASE_DATAGRAM_SIZE, false, &rtt);
+        assert_eq!(cubic.window(), initial_window + BASE_DATAGRAM_SIZE);
+        assert_eq!(cubic.state.ca_start_time, None);
+
+        cubic.on_congestion_event(resume + rtt.get(), resume, true, false, 0);
+        assert_eq!(cubic.state.ca_start_time, None);
+        let mut sent = resume + 2 * rtt.get();
+        while cubic.window() < cubic.state.ssthresh {
+            cubic.on_ack(sent + rtt.get(), sent, BASE_DATAGRAM_SIZE, false, &rtt);
+            sent += rtt.get();
+        }
+        assert_eq!(cubic.state.ca_start_time, None);
+        cubic.on_ack(sent + rtt.get(), sent, BASE_DATAGRAM_SIZE, false, &rtt);
+        assert_eq!(cubic.state.ca_start_time, Some(sent + rtt.get()));
     }
 }
