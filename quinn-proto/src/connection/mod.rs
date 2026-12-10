@@ -530,13 +530,18 @@ impl Connection {
             _ => false,
         };
 
-        // Check whether we need to send an ACK_FREQUENCY frame
+        // Check whether we need to send an ACK_FREQUENCY frame. A lost frame stays pending until
+        // it is sent again.
         if let Some(config) = &self.config.ack_frequency_config {
-            self.spaces[SpaceId::Data].pending.ack_frequency = self
-                .ack_frequency
-                .should_send_ack_frequency(self.path.rtt.get(), config, &self.peer_params)
-                && self.highest_space == SpaceId::Data
-                && self.peer_supports_ack_frequency();
+            self.spaces[SpaceId::Data].pending.ack_frequency |=
+                self.ack_frequency.should_send_ack_frequency(
+                    self.path.rtt.get(),
+                    self.path.congestion.window(),
+                    self.path.current_mtu(),
+                    config,
+                    &self.peer_params,
+                ) && self.highest_space == SpaceId::Data
+                    && self.peer_supports_ack_frequency();
         }
 
         // Reserving capacity can provide more capacity than we asked for. However, we are not
@@ -1565,7 +1570,7 @@ impl Connection {
                 }
 
                 // Notify ack frequency that a packet was acked, because it might contain an ACK_FREQUENCY frame
-                self.ack_frequency.on_acked(packet);
+                self.ack_frequency.on_acked(space, packet);
 
                 self.on_packet_acked(now, info);
             }
@@ -1877,6 +1882,7 @@ impl Connection {
                 }
                 self.spaces[pn_space].pending |= info.retransmits;
                 self.path.mtud.on_non_probe_lost(packet, info.size);
+                self.ack_frequency.on_lost(pn_space, packet);
 
                 if in_flight {
                     self.spaces[pn_space].lost_packets.insert(
@@ -3414,11 +3420,16 @@ impl Connection {
                 &self.peer_params,
             );
 
-            trace!(?max_ack_delay, "ACK_FREQUENCY");
+            let ack_eliciting_threshold = config.candidate_ack_eliciting_threshold(
+                self.path.congestion.window(),
+                self.path.current_mtu(),
+            );
+
+            trace!(?max_ack_delay, %ack_eliciting_threshold, "ACK_FREQUENCY");
 
             frame::AckFrequency {
                 sequence: sequence_number,
-                ack_eliciting_threshold: config.ack_eliciting_threshold,
+                ack_eliciting_threshold,
                 request_max_ack_delay: max_ack_delay.as_micros().try_into().unwrap_or(VarInt::MAX),
                 reordering_threshold: config.reordering_threshold,
             }
@@ -3426,7 +3437,8 @@ impl Connection {
 
             sent.retransmits.get_or_create().ack_frequency = true;
 
-            self.ack_frequency.ack_frequency_sent(pn, max_ack_delay);
+            self.ack_frequency
+                .ack_frequency_sent(pn, max_ack_delay, ack_eliciting_threshold);
             self.stats.frame_tx.ack_frequency += 1;
         }
 

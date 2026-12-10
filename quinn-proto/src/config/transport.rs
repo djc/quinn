@@ -515,6 +515,11 @@ impl AckFrequencyConfig {
     /// ack-eliciting packets have been received. A value of 0 results in a receiver immediately
     /// acknowledging every ack-eliciting packet.
     ///
+    /// This value is an upper bound. The threshold requested of the peer is lowered so that the
+    /// peer acknowledges about twice per congestion window, and an updated ACK_FREQUENCY
+    /// frame is sent as the window changes. A small window, such as the initial one, is then not
+    /// stalled until the peer's `max_ack_delay` expires.
+    ///
     /// Defaults to 1, which sends ACK frames for every other ack-eliciting packet.
     pub fn ack_eliciting_threshold(&mut self, value: VarInt) -> &mut Self {
         self.ack_eliciting_threshold = value;
@@ -553,6 +558,21 @@ impl AckFrequencyConfig {
     pub fn reordering_threshold(&mut self, value: VarInt) -> &mut Self {
         self.reordering_threshold = value;
         self
+    }
+
+    /// Returns the ack-eliciting threshold to request of the peer in an ACK_FREQUENCY frame
+    ///
+    /// The configured threshold is an upper bound. The requested threshold is kept low enough for
+    /// the peer to acknowledge about `ACKS_PER_WINDOW` times per congestion window, so a small
+    /// window (such as the initial one, or one shrunk by a loss) is not stalled until the peer's
+    /// `max_ack_delay` expires.
+    pub(crate) fn candidate_ack_eliciting_threshold(&self, window: u64, mtu: u16) -> VarInt {
+        let window_packets = window / u64::from(mtu.max(1));
+        let threshold = (window_packets / ACKS_PER_WINDOW).saturating_sub(1);
+        Ord::min(
+            self.ack_eliciting_threshold,
+            VarInt::from_u64(threshold).unwrap_or(VarInt::MAX),
+        )
     }
 }
 
@@ -807,3 +827,10 @@ impl fmt::Debug for IdleTimeout {
         self.0.fmt(f)
     }
 }
+
+/// Number of acknowledgements requested of the peer per congestion window
+///
+/// Bounds the requested ack-eliciting threshold as in section 8.1 of
+/// draft-ietf-quic-ack-frequency-14.
+// Keep in sync with `AckFrequencyConfig::ack_eliciting_threshold` documentation
+const ACKS_PER_WINDOW: u64 = 2;
