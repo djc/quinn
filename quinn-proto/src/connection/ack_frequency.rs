@@ -9,7 +9,7 @@ pub(super) struct AckFrequencyState {
     //
     // Sending ACK_FREQUENCY frames
     //
-    in_flight_ack_frequency_frame: Option<(u64, Duration)>,
+    in_flight_ack_frequency_frame: Option<InFlightAckFrequency>,
     next_outgoing_sequence_number: VarInt,
     pub(super) peer_max_ack_delay: Duration,
 
@@ -61,8 +61,8 @@ impl AckFrequencyState {
     /// might be already in use by the peer).
     pub(super) fn max_ack_delay_for_pto(&self) -> Duration {
         // Note: we have at most one in-flight ACK_FREQUENCY frame
-        if let Some((_, max_ack_delay)) = self.in_flight_ack_frequency_frame {
-            self.peer_max_ack_delay.max(max_ack_delay)
+        if let Some(frame) = &self.in_flight_ack_frequency_frame {
+            self.peer_max_ack_delay.max(frame.max_ack_delay)
         } else {
             self.peer_max_ack_delay
         }
@@ -90,23 +90,24 @@ impl AckFrequencyState {
         }
         let current = self
             .in_flight_ack_frequency_frame
-            .map_or(self.peer_max_ack_delay, |(_, pending)| pending);
+            .as_ref()
+            .map_or(self.peer_max_ack_delay, |frame| frame.max_ack_delay);
         let desired = self.candidate_max_ack_delay(rtt, config, peer_params);
         let error = (desired.as_secs_f32() / current.as_secs_f32()) - 1.0;
         error.abs() > MAX_RTT_ERROR
     }
 
     /// Notifies the [`AckFrequencyState`] that a packet containing an ACK_FREQUENCY frame was sent
-    pub(super) fn ack_frequency_sent(&mut self, pn: u64, requested_max_ack_delay: Duration) {
-        self.in_flight_ack_frequency_frame = Some((pn, requested_max_ack_delay));
+    pub(super) fn ack_frequency_sent(&mut self, pn: u64, max_ack_delay: Duration) {
+        self.in_flight_ack_frequency_frame = Some(InFlightAckFrequency { pn, max_ack_delay });
     }
 
     /// Notifies the [`AckFrequencyState`] that a packet has been ACKed
     pub(super) fn on_acked(&mut self, pn: u64) {
-        match self.in_flight_ack_frequency_frame {
-            Some((number, requested_max_ack_delay)) if number == pn => {
+        match &self.in_flight_ack_frequency_frame {
+            Some(frame) if frame.pn == pn => {
+                self.peer_max_ack_delay = frame.max_ack_delay;
                 self.in_flight_ack_frequency_frame = None;
-                self.peer_max_ack_delay = requested_max_ack_delay;
             }
             _ => {}
         }
@@ -147,6 +148,13 @@ impl AckFrequencyState {
 
         Ok(true)
     }
+}
+
+/// An ACK_FREQUENCY frame that the peer has not acknowledged yet
+struct InFlightAckFrequency {
+    /// Number of the packet that carried the frame
+    pn: u64,
+    max_ack_delay: Duration,
 }
 
 /// Maximum proportion difference between the most recently requested max ACK delay and the
