@@ -552,11 +552,10 @@ impl Connection {
         let mut congestion_blocked = false;
 
         // Iterate over all spaces and find data to send
-        let mut space_idx = 0;
-        // This loop will potentially spend multiple iterations in the same `SpaceId`, so we cannot
-        // trivially rewrite it to just loop through `SpaceId::VALUES`.
-        while space_idx < SpaceId::VALUES.len() {
-            let space_id = SpaceId::VALUES[space_idx];
+        // This loop will potentially spend multiple iterations in the same `SpaceId`, so we use a
+        // peekable iterator and advance it explicitly
+        let mut space_ids = SpaceId::VALUES.into_iter().peekable();
+        while let Some(&space_id) = space_ids.peek() {
             // Number of bytes available for frames if this is a 1-RTT packet. We're guaranteed to
             // be able to send an individual frame at least this large in the next 1-RTT
             // packet. This could be generalized to support every space, but it's only needed to
@@ -570,7 +569,7 @@ impl Connection {
             // Is there data or a close message to send in this space?
             let can_send = self.space_can_send(space_id, frame_space_1rtt);
             if can_send.is_empty() && (!close || self.spaces[space_id].crypto.is_none()) {
-                space_idx += 1;
+                space_ids.next();
                 continue;
             }
 
@@ -642,7 +641,7 @@ impl Connection {
 
                     let bytes_to_send = segment_size as u64 + untracked_bytes;
                     if self.path.in_flight.bytes + bytes_to_send > self.path.congestion.window() {
-                        space_idx += 1;
+                        space_ids.next();
                         congestion_blocked = true;
                         // We continue instead of breaking here in order to avoid
                         // blocking loss probes queued for higher spaces.
@@ -881,7 +880,7 @@ impl Connection {
                     // Send a close frame in every possible space for robustness, per RFC9000
                     // "Immediate Close during the Handshake". Don't bother trying to send anything
                     // else.
-                    space_idx += 1;
+                    space_ids.next();
                     continue;
                 }
             }
@@ -947,7 +946,7 @@ impl Connection {
             // Keep information about the packet around until it gets finalized
             sent_frames = Some(sent);
 
-            // Don't increment space_idx.
+            // Don't advance space_ids.
             // We stay in the current space and check if there is more data to send.
         }
 
