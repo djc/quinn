@@ -286,6 +286,37 @@ fn stats_include_congestion_controller_bandwidth_estimate() {
 }
 
 #[test]
+fn bbr_randomness_follows_endpoint_rng_seed() {
+    let _guard = subscribe();
+    let connect = |seed| {
+        let mut transport = TransportConfig::default();
+        transport.congestion_controller_factory(Arc::new(congestion::BbrConfig::default()));
+        let mut config = client_config();
+        config.transport_config(Arc::new(transport));
+        let mut endpoint_config = EndpointConfig::default();
+        endpoint_config.rng_seed(Some(seed));
+
+        let mut pair = Pair::new(Arc::new(endpoint_config), server_config());
+        let client_ch = pair.begin_connect(config);
+        pair.client_conn_mut(client_ch)
+            .congestion_state()
+            .clone_box()
+            .into_any()
+            .downcast::<congestion::Bbr>()
+            .unwrap()
+    };
+
+    assert_eq!(
+        connect([7; 32]).random_number_generator(),
+        connect([7; 32]).random_number_generator()
+    );
+    assert_ne!(
+        connect([7; 32]).random_number_generator(),
+        connect([8; 32]).random_number_generator()
+    );
+}
+
+#[test]
 fn draft_version_compat() {
     let _guard = subscribe();
 

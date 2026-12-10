@@ -111,6 +111,21 @@ pub struct ControllerMetrics {
 pub trait ControllerFactory {
     /// Construct a fresh `Controller`
     fn build(self: Arc<Self>, now: Instant, current_mtu: u16) -> Box<dyn Controller>;
+
+    /// Construct a fresh `Controller` that derives its randomness from `seed`
+    ///
+    /// Connections call this with a seed drawn from their own random number generator, so the
+    /// controller follows [`EndpointConfig::rng_seed()`](crate::EndpointConfig::rng_seed). The
+    /// default implementation ignores `seed` and calls [`build()`](Self::build).
+    #[allow(unused_variables)]
+    fn build_seeded(
+        self: Arc<Self>,
+        now: Instant,
+        current_mtu: u16,
+        seed: u64,
+    ) -> Box<dyn Controller> {
+        self.build(now, current_mtu)
+    }
 }
 
 const BASE_DATAGRAM_SIZE: u64 = 1200;
