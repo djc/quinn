@@ -9,10 +9,12 @@ use tinyvec::TinyVec;
 
 use crate::{
     Dir, MAX_CID_SIZE, RESET_TOKEN_SIZE, ResetToken, StreamId, TransportError, TransportErrorCode,
-    VarInt,
+    VarInt, backing_size_after_detach,
     coding::{self, BufExt, BufMutExt, UnexpectedEnd},
+    detach_if_oversized,
     range_set::ArrayRangeSet,
     shared::{ConnectionId, EcnCodepoint},
+    split_prefix_detached,
 };
 
 #[cfg(feature = "arbitrary")]
@@ -581,11 +583,20 @@ impl NewToken {
 
 pub(crate) struct Iter {
     bytes: Bytes,
+    backing_size: usize,
     last_ty: Option<FrameType>,
 }
 
 impl Iter {
     pub(crate) fn new(payload: Bytes) -> Result<Self, TransportError> {
+        let backing_size = payload.len();
+        Self::with_backing_size(payload, backing_size)
+    }
+
+    pub(crate) fn with_backing_size(
+        payload: Bytes,
+        backing_size: usize,
+    ) -> Result<Self, TransportError> {
         if payload.is_empty() {
             // "An endpoint MUST treat receipt of a packet containing no frames as a
             // connection error of type PROTOCOL_VIOLATION."
@@ -596,9 +607,15 @@ impl Iter {
         }
 
         Ok(Self {
+            backing_size: backing_size.max(payload.len()),
             bytes: payload,
             last_ty: None,
         })
+    }
+
+    /// Backing allocation size of a frame payload slice of `len` bytes yielded by this iterator
+    pub(crate) fn slice_backing_size(&self, len: usize) -> usize {
+        backing_size_after_detach(len, self.backing_size)
     }
 
     /// Decode the next frame and report its encoded size, including its header.
@@ -613,7 +630,7 @@ impl Iter {
         if len > self.bytes.remaining() as u64 {
             return Err(UnexpectedEnd);
         }
-        Ok(self.bytes.split_to(len as usize))
+        Ok(split_prefix_detached(&mut self.bytes, len as usize, self.backing_size).0)
     }
 
     fn try_next(&mut self) -> Result<Frame, IterErr> {
@@ -774,7 +791,8 @@ impl Iter {
     }
 
     fn take_remaining(&mut self) -> Bytes {
-        mem::take(&mut self.bytes)
+        let slice = mem::take(&mut self.bytes);
+        detach_if_oversized(slice, self.backing_size).0
     }
 }
 
@@ -1132,6 +1150,113 @@ mod test {
         let frames = frames(buf);
         assert_eq!(frames.len(), 1);
         assert_matches!(&frames[0], Frame::ImmediateAck);
+    }
+
+    #[test]
+    fn empty_datagram_without_length_does_not_pin_packet() {
+        let mut raw = vec![0u8; 1440];
+        *raw.last_mut().unwrap() = 0x30; // DATAGRAM frame without Length field (RFC 9221 §4)
+        let payload = Bytes::from(raw);
+        let _pin = payload.clone();
+        let start = payload.as_ptr() as usize;
+        let end = start + payload.len();
+
+        let decoded: Vec<Frame> = Iter::new(payload).unwrap().map(Result::unwrap).collect();
+        let Some(Frame::Datagram(datagram)) = decoded.last() else {
+            panic!("expected trailing DATAGRAM frame, got {decoded:?}");
+        };
+        assert!(datagram.data.is_empty());
+        let ptr = datagram.data.as_ptr() as usize;
+        assert!(
+            !(start..=end).contains(&ptr),
+            "empty 0x30 DATAGRAM must not retain the packet buffer"
+        );
+    }
+
+    #[test]
+    fn iter_detaches_oversized_frames_and_keeps_full_frames_zero_copy() {
+        // Small STREAM, DATAGRAM, NEW_TOKEN, and CONNECTION_CLOSE frames padded to 1440 bytes
+        // must all be detached from the packet buffer at the decode boundary.
+        let mut raw = Vec::new();
+        StreamMeta {
+            id: StreamId(0),
+            offsets: 0..4,
+            fin: false,
+        }
+        .encode(true, &mut raw);
+        raw.extend_from_slice(b"data");
+        Datagram {
+            data: Bytes::from_static(b"dg"),
+        }
+        .encode(true, &mut raw);
+        NewToken {
+            token: Bytes::from_static(b"tok"),
+        }
+        .encode(&mut raw);
+        ConnectionClose {
+            error_code: TransportErrorCode::NO_ERROR,
+            frame_type: None,
+            reason: Bytes::from_static(b"bye"),
+        }
+        .encode(&mut raw, 100);
+        raw.resize(1440, 0);
+
+        let payload = Bytes::from(raw);
+        let _pin = payload.clone();
+        let start = payload.as_ptr() as usize;
+        let end = start + payload.len();
+        let mut iter = Iter::with_backing_size(payload, 1440).unwrap();
+        let mut checked = 0;
+        while let Some(res) = iter.next() {
+            match res.unwrap() {
+                Frame::Stream(s) => {
+                    assert_eq!(&s.data[..], b"data");
+                    assert!(!(start..end).contains(&(s.data.as_ptr() as usize)));
+                    assert_eq!(iter.slice_backing_size(s.data.len()), 4);
+                    checked += 1;
+                }
+                Frame::Datagram(d) => {
+                    assert_eq!(&d.data[..], b"dg");
+                    assert!(!(start..end).contains(&(d.data.as_ptr() as usize)));
+                    checked += 1;
+                }
+                Frame::NewToken(t) => {
+                    assert_eq!(&t.token[..], b"tok");
+                    assert!(!(start..end).contains(&(t.token.as_ptr() as usize)));
+                    checked += 1;
+                }
+                Frame::Close(Close::Connection(c)) => {
+                    assert_eq!(&c.reason[..], b"bye");
+                    assert!(!(start..end).contains(&(c.reason.as_ptr() as usize)));
+                    checked += 1;
+                }
+                Frame::Padding => {}
+                other => panic!("unexpected frame {other:?}"),
+            }
+        }
+        assert_eq!(checked, 4);
+
+        // Full-size STREAM frame (>= half of backing allocation) stays zero-copy.
+        let mut full = Vec::new();
+        StreamMeta {
+            id: StreamId(0),
+            offsets: 0..1000,
+            fin: false,
+        }
+        .encode(false, &mut full);
+        full.extend_from_slice(&vec![0x55; 1000]);
+        let payload = Bytes::from(full);
+        let _pin_full = payload.clone();
+        let backing = payload.len();
+        let start = payload.as_ptr() as usize;
+        let end = start + backing;
+        let mut iter = Iter::with_backing_size(payload, backing).unwrap();
+        let Some(Ok(Frame::Stream(s))) = iter.next() else {
+            panic!("expected STREAM frame");
+        };
+        assert_eq!(s.data.len(), 1000);
+        assert!((start..end).contains(&(s.data.as_ptr() as usize)));
+        assert_eq!(iter.slice_backing_size(s.data.len()), backing);
     }
 
     const APPLICATION_ERROR_CODES: &[u64] = &[

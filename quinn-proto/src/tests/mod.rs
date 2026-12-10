@@ -3256,6 +3256,84 @@ fn datagram_send_recv() {
 }
 
 #[test]
+fn coalesced_packet_detaches_trailing_datagram_and_stream() {
+    use crate::coding::Codec as _;
+    use bytes::BufMut as _;
+
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (client_ch, server_ch) = pair.connect();
+
+    // Build an exact-sized coalesced datagram with a bogus Handshake Long Header ahead of the
+    // trailing 1-RTT packet. Payloads are 80 bytes (> half of `short_packet.len()`), so
+    // `frame::Iter` stays zero-copy and only `PartialDecode::new_coalesced` prevents pinning the
+    // ~1.5 KiB coalesced buffer.
+    let make_coalesced = |short_packet: &[u8]| -> (BytesMut, usize, usize) {
+        const JUNK_PAYLOAD_LEN: usize = 1350;
+        let dcid = &short_packet[1..9];
+        let mut raw = Vec::new();
+        raw.put_u8(0xe0); // Long Header, Handshake (type 2)
+        raw.put_u32(1); // QUIC v1
+        raw.put_u8(dcid.len() as u8);
+        raw.extend_from_slice(dcid);
+        raw.put_u8(0); // SCID len = 0
+        VarInt::from_u32(JUNK_PAYLOAD_LEN as u32).encode(&mut raw);
+        raw.put_bytes(0xEE, JUNK_PAYLOAD_LEN);
+        raw.extend_from_slice(short_packet);
+        let dgram = BytesMut::from(&raw[..]);
+        let start = dgram.as_ptr() as usize;
+        let end = start + dgram.capacity();
+        (dgram, start, end)
+    };
+
+    // 1. Trailing 80-byte DATAGRAM frame must not pin the coalesced datagram buffer.
+    let dgram_payload = [0x41u8; 80];
+    pair.client_datagrams(client_ch)
+        .send(Bytes::copy_from_slice(&dgram_payload), true)
+        .unwrap();
+    pair.drive_client();
+    let (_, ecn, raw_dgram_pkt) = pair.server.inbound.pop_back().unwrap();
+    assert!(dgram_payload.len() * 2 >= raw_dgram_pkt.len());
+    let (coalesced, start, end) = make_coalesced(&raw_dgram_pkt);
+    pair.server.inbound.push_back((pair.time, ecn, coalesced));
+    pair.drive_server();
+
+    let got_dgram = pair.server_datagrams(server_ch).recv().unwrap();
+    assert_eq!(&got_dgram[..], &dgram_payload);
+    assert!(
+        !(start..end).contains(&(got_dgram.as_ptr() as usize)),
+        "coalesced DATAGRAM must detach from oversized datagram allocation"
+    );
+
+    // 2. Trailing 80-byte STREAM frame must not pin the coalesced datagram buffer.
+    let stream_payload = [0x42u8; 80];
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    pair.client_send(client_ch, s)
+        .write(&stream_payload)
+        .unwrap();
+    pair.drive_client();
+    let (_, ecn, raw_stream_pkt) = pair.server.inbound.pop_back().unwrap();
+    assert!(stream_payload.len() * 2 >= raw_stream_pkt.len());
+    let (coalesced, start, end) = make_coalesced(&raw_stream_pkt);
+    pair.server.inbound.push_back((pair.time, ecn, coalesced));
+    pair.drive_server();
+
+    let recv_s = pair.server_streams(server_ch).accept(Dir::Uni).unwrap();
+    let chunk = pair
+        .server_recv(server_ch, recv_s)
+        .read(true)
+        .unwrap()
+        .next(usize::MAX)
+        .unwrap()
+        .unwrap();
+    assert_eq!(&chunk.bytes[..], &stream_payload);
+    assert!(
+        !(start..end).contains(&(chunk.bytes.as_ptr() as usize)),
+        "coalesced STREAM chunk must detach from oversized datagram allocation"
+    );
+}
+
+#[test]
 fn datagram_recv_buffer_overflow() {
     let _guard = subscribe();
     const PAYLOAD_WINDOW: usize = 100;

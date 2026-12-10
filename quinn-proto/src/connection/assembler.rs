@@ -4,9 +4,9 @@ use std::{
     mem,
 };
 
-use bytes::{Buf, Bytes, BytesMut};
+use bytes::{Buf, Bytes};
 
-use crate::range_set::RangeSet;
+use crate::{detach_if_oversized, range_set::RangeSet, split_prefix_detached};
 
 /// Helper to assemble unordered stream frames into an ordered stream
 #[derive(Debug, Default)]
@@ -56,37 +56,28 @@ impl Assembler {
         Ok(())
     }
 
-    /// Get the the next chunk
+    /// Get the next chunk
     pub(super) fn read(&mut self, max_length: usize, ordered: bool) -> Option<Chunk> {
-        while ordered && self.data.front()?.end() <= self.bytes_read {
-            // Next buffer ends before the current read index
-            let front = self.data.pop_front().unwrap();
-            self.buffered -= front.bytes.len();
-            self.allocated -= front.allocation_size;
-        }
+        let skip = self.ready_front_skip(ordered)?;
+        let mut front = self.data.pop_front().unwrap();
+        let remaining = front.bytes.len() - skip;
+        let offset = front.offset + skip as u64;
 
-        if ordered && self.data.front()?.offset > self.bytes_read {
-            // Next buffer starts after the current read index
-            return None;
-        }
-
-        let mut front = self.data.pop_front()?;
-        if ordered && let Some(skip) = self.bytes_read.checked_sub(front.offset) {
-            // Advance front to the slice of useful data
-            front.bytes.advance(skip as usize);
-            front.offset = self.bytes_read;
-            self.buffered -= skip as usize;
-        }
-
-        let chunk = if max_length < front.bytes.len() {
-            // Take a prefix of the front buffer and reinsert the remainder
-            let chunk = Chunk::new(front.offset, front.bytes.split_to(max_length));
-            front.offset += max_length as u64;
-            let idx = self.data.iter().take_while(|other| **other < front).count();
-            self.data.insert(idx, front);
-            chunk
+        let chunk = if max_length < remaining {
+            if skip > 0 {
+                front.bytes.advance(skip);
+                front.offset = offset;
+                self.buffered -= skip;
+            }
+            let (prefix, alloc_freed) = front.split_prefix(max_length);
+            self.allocated -= alloc_freed;
+            self.reinsert_front(front);
+            Chunk::new(offset, prefix)
         } else {
-            // Take the entirety of the front buffer
+            if skip > 0 {
+                self.buffered -= skip;
+                self.allocated -= front.advance(skip);
+            }
             self.allocated -= front.allocation_size;
             Chunk::new(front.offset, front.bytes)
         };
@@ -96,59 +87,130 @@ impl Assembler {
         Some(chunk)
     }
 
-    /// Copy fragmented chunk data to new chunks backed by a single buffer
+    /// Pass the stream offset and up to `max_length` bytes of the next chunk to `f` without
+    /// cloning or detaching the prefix slice
+    pub(super) fn read_with(
+        &mut self,
+        max_length: usize,
+        ordered: bool,
+        f: impl FnOnce(u64, &[u8]),
+    ) -> Option<usize> {
+        let skip = self.ready_front_skip(ordered)?;
+        let front = self.data.front().unwrap();
+        let offset = front.offset + skip as u64;
+        let len = max_length.min(front.bytes.len() - skip);
+        f(offset, &front.bytes[skip..skip + len]);
+        if len == 0 {
+            return Some(0);
+        }
+
+        let mut front = self.data.pop_front().unwrap();
+        let consume = skip + len;
+        if consume < front.bytes.len() {
+            self.allocated -= front.advance(consume);
+            self.reinsert_front(front);
+        } else {
+            self.allocated -= front.allocation_size;
+        }
+
+        self.bytes_read += len as u64;
+        self.buffered -= consume;
+        Some(len)
+    }
+
+    /// Discard consumed front chunks and return the leading overlap to skip on the next ready
+    /// chunk without mutating it in place
+    fn ready_front_skip(&mut self, ordered: bool) -> Option<usize> {
+        while ordered && self.data.front()?.end() <= self.bytes_read {
+            // Next buffer ends before the current read index
+            let front = self.data.pop_front().unwrap();
+            self.buffered -= front.bytes.len();
+            self.allocated -= front.allocation_size;
+        }
+
+        let front = self.data.front()?;
+        if ordered && front.offset > self.bytes_read {
+            // Next buffer starts after the current read index
+            return None;
+        }
+
+        let skip = if ordered {
+            self.bytes_read.saturating_sub(front.offset) as usize
+        } else {
+            0
+        };
+        Some(skip)
+    }
+
+    fn reinsert_front(&mut self, front: Buffer) {
+        let idx = self.data.iter().take_while(|other| **other < front).count();
+        self.data.insert(idx, front);
+    }
+
+    /// Copy fragmented chunk data into contiguous buffers, one allocation per span
     ///
-    /// This makes sure we're not unnecessarily holding on to many larger allocations.
-    /// We merge contiguous chunks in the process of doing so. Bytes before `start`
-    /// are treated as already delivered and discarded.
+    /// This makes sure we're not unnecessarily holding on to many larger allocations,
+    /// and that reading a leading span releases its memory even if a later span remains
+    /// blocked behind a gap. Bytes before `start` are treated as already delivered and discarded.
     fn defragment(&mut self, start: u64) {
         // Chunks smaller than min_chunk_size are merged regardless of fragmentation
         let min_chunk_size = max(self.buffered.div_ceil(MAX_CHUNKS), MIN_RETAINED_CHUNK_SIZE);
         let mut buffers = mem::take(&mut self.data);
         self.buffered = 0;
-        let mut fragmented_buffered = 0;
+        self.allocated = 0;
         let mut offset = start;
         for chunk in &mut buffers {
             chunk.try_mark_defragment(offset);
             let size = chunk.bytes.len();
             offset = chunk.offset + size as u64;
             self.buffered += size;
-            if !chunk.defragmented || size < min_chunk_size {
-                fragmented_buffered += size;
-            }
         }
-        self.allocated = self.buffered;
         self.data.reserve(buffers.len());
-        let mut buffer = BytesMut::with_capacity(fragmented_buffered);
-        let mut offset = 0;
-        for chunk in buffers {
+
+        while let Some(front) = buffers.pop_front() {
             // bytes might be empty after try_mark_defragment
-            if chunk.bytes.is_empty() {
+            if front.bytes.is_empty() {
                 continue;
             }
-            if chunk.defragmented && chunk.bytes.len() >= min_chunk_size {
-                // The accumulated chunk starts before this one, so it goes first
-                if !buffer.is_empty() {
-                    self.data
-                        .push_back(Buffer::new_defragmented(offset, buffer.split().freeze()));
-                }
-                offset = chunk.end();
-                self.data.push_back(chunk);
+            if front.defragmented && front.bytes.len() >= min_chunk_size {
+                self.allocated += front.allocation_size;
+                self.data.push_back(front);
                 continue;
             }
-            // Overlap is resolved by try_mark_defragment
-            if chunk.offset != offset + (buffer.len() as u64) {
-                if !buffer.is_empty() {
-                    self.data
-                        .push_back(Buffer::new_defragmented(offset, buffer.split().freeze()));
+
+            let span_start = front.offset;
+            let mut span_len = front.bytes.len();
+            let mut span_count = 0;
+            for next in &buffers {
+                if next.bytes.is_empty() {
+                    span_count += 1;
+                    continue;
                 }
-                offset = chunk.offset;
+                if (next.defragmented && next.bytes.len() >= min_chunk_size)
+                    || next.offset != span_start + span_len as u64
+                {
+                    break;
+                }
+                span_len += next.bytes.len();
+                span_count += 1;
             }
-            buffer.extend_from_slice(&chunk.bytes);
-        }
-        if !buffer.is_empty() {
-            self.data
-                .push_back(Buffer::new_defragmented(offset, buffer.split().freeze()));
+
+            // Reuse an already-defragmented chunk when it has no contiguous neighbor to merge.
+            if front.defragmented && span_len == front.bytes.len() {
+                self.allocated += front.allocation_size;
+                self.data.push_back(front);
+                continue;
+            }
+
+            let mut span = Vec::with_capacity(span_len);
+            span.extend_from_slice(&front.bytes);
+            for _ in 0..span_count {
+                let next = buffers.pop_front().unwrap();
+                span.extend_from_slice(&next.bytes);
+            }
+            let buf = Buffer::new_defragmented(span_start, Bytes::from(span));
+            self.allocated += buf.allocation_size;
+            self.data.push_back(buf);
         }
     }
 
@@ -171,11 +233,12 @@ impl Assembler {
             // Discard duplicate data
             for duplicate in recvd.replace(offset..offset + bytes.len() as u64) {
                 if duplicate.start > offset {
-                    let buffer = Buffer::new(
-                        offset,
-                        bytes.split_to((duplicate.start - offset) as usize),
+                    let (slice, allocation_size) = split_prefix_detached(
+                        &mut bytes,
+                        (duplicate.start - offset) as usize,
                         allocation_size,
                     );
+                    let buffer = Buffer::from_detached(offset, slice, allocation_size);
                     self.buffered += buffer.bytes.len();
                     self.allocated += buffer.allocation_size;
                     insert_ordered(&mut self.data, buffer);
@@ -259,16 +322,23 @@ impl Chunk {
 struct Buffer {
     offset: u64,
     bytes: Bytes,
-    /// Size of the allocation behind `bytes`, if `defragmented == false`.
-    /// Otherwise this will be set to `bytes.len()` by `try_mark_defragment`.
-    /// Will never be less than `bytes.len()`.
+    /// Backing allocation size of `bytes`, bounded by `is_oversized_backing` outside `defragment`
+    ///
+    /// Never reduced without detaching `bytes`.
     allocation_size: usize,
     defragmented: bool,
 }
 
 impl Buffer {
-    /// Constructs a new fragmented Buffer
+    /// Constructs a new Buffer, detaching if oversized
     fn new(offset: u64, bytes: Bytes, allocation_size: usize) -> Self {
+        let (bytes, allocation_size) = detach_if_oversized(bytes, allocation_size);
+        Self::from_detached(offset, bytes, allocation_size)
+    }
+
+    /// Constructs a new Buffer from a slice that has already passed `detach_if_oversized` or
+    /// `split_prefix_detached`
+    fn from_detached(offset: u64, bytes: Bytes, allocation_size: usize) -> Self {
         Self {
             offset,
             bytes,
@@ -288,6 +358,31 @@ impl Buffer {
         }
     }
 
+    /// Advances past the first `n` bytes, returning any reduction in `allocation_size`
+    fn advance(&mut self, n: usize) -> usize {
+        self.bytes.advance(n);
+        self.offset += n as u64;
+        self.defragmented = false;
+        self.detach_if_oversized()
+    }
+
+    /// Splits off the first `n` bytes, returning the prefix and any reduction in
+    /// `self.allocation_size`
+    fn split_prefix(&mut self, n: usize) -> (Bytes, usize) {
+        let (prefix, _) = split_prefix_detached(&mut self.bytes, n, self.allocation_size);
+        self.offset += n as u64;
+        self.defragmented = false;
+        let alloc_freed = self.detach_if_oversized();
+        (prefix, alloc_freed)
+    }
+
+    fn detach_if_oversized(&mut self) -> usize {
+        let orig_alloc = self.allocation_size;
+        let bytes = mem::take(&mut self.bytes);
+        (self.bytes, self.allocation_size) = detach_if_oversized(bytes, orig_alloc);
+        orig_alloc - self.allocation_size
+    }
+
     /// Exclusive upper bound of the covered index range
     fn end(&self) -> u64 {
         self.offset + self.bytes.len() as u64
@@ -305,13 +400,9 @@ impl Buffer {
             return;
         }
         self.bytes.advance(duplicate);
-        // Make sure that fragmented buffers with high utilization become defragmented and
-        // defragmented buffers remain defragmented
-        self.defragmented = self.defragmented || self.bytes.len() * 6 / 5 >= self.allocation_size;
-        if self.defragmented {
-            // Make sure that defragmented buffers do not contribute to over-allocation
-            self.allocation_size = self.bytes.len();
-        }
+        // Re-evaluate utilization against the original `allocation_size` (never shrinking it
+        // without copying) so repeated small trims eventually force defragmentation.
+        self.defragmented = self.bytes.len().saturating_mul(6) / 5 >= self.allocation_size;
     }
 }
 
@@ -951,6 +1042,290 @@ mod test {
             got.extend_from_slice(&chunk.bytes);
         }
         assert_eq!(&got[..], b"abcdefghij");
+    }
+
+    #[test]
+    fn overlapping_trim_detaches_oversized_buffer() {
+        let assert_detached = |chunk: &Chunk, orig: &Bytes| {
+            let start = orig.as_ptr() as usize;
+            let end = start + orig.len();
+            assert!(!(start..end).contains(&(chunk.bytes.as_ptr() as usize)));
+        };
+
+        // 1. Ordered insert trimmed against `bytes_read`.
+        let mut x = Assembler::new();
+        x.insert(0, Bytes::from(vec![b'a'; 1399]), 1399).unwrap();
+        assert_eq!(x.read(usize::MAX, true).unwrap().bytes.len(), 1399);
+        let overlap = Bytes::from(vec![b'b'; 1400]);
+        x.insert(0, overlap.clone(), 1400).unwrap();
+        assert_eq!(x.allocated, 1);
+        let chunk = x.read(usize::MAX, true).unwrap();
+        assert_eq!(&chunk.bytes[..], b"b");
+        assert_detached(&chunk, &overlap);
+
+        // 2. Ordered read trimmed when two overlapping frames are buffered before reading.
+        let mut y = Assembler::new();
+        y.insert(0, Bytes::from(vec![b'a'; 1399]), 1399).unwrap();
+        let second = Bytes::from(vec![b'c'; 1400]);
+        y.insert(1, second.clone(), 1400).unwrap();
+        assert_eq!(y.read(usize::MAX, true).unwrap().bytes.len(), 1399);
+        let chunk = y.read(usize::MAX, true).unwrap();
+        assert_eq!(&chunk.bytes[..], b"cc");
+        assert_detached(&chunk, &second);
+        assert_eq!(y.allocated, 0);
+
+        // 3. Unordered insert trimmed against `recvd` (trailing and leading slices).
+        let mut z = Assembler::new();
+        z.ensure_ordering(false).unwrap();
+        z.insert(0, Bytes::from(vec![b'a'; 1399]), 1399).unwrap();
+        assert_eq!(z.read(usize::MAX, false).unwrap().bytes.len(), 1399);
+        let third = Bytes::from(vec![b'd'; 1400]);
+        z.insert(0, third.clone(), 1400).unwrap();
+        assert_eq!(z.allocated, 1);
+        let chunk = z.read(usize::MAX, false).unwrap();
+        assert_eq!(&chunk.bytes[..], b"d");
+        assert_detached(&chunk, &third);
+
+        let mut w = Assembler::new();
+        w.ensure_ordering(false).unwrap();
+        w.insert(1, Bytes::from(vec![b'a'; 1399]), 1399).unwrap();
+        assert_eq!(w.read(usize::MAX, false).unwrap().bytes.len(), 1399);
+        let fourth = Bytes::from(vec![b'e'; 1400]);
+        w.insert(0, fourth.clone(), 1400).unwrap();
+        assert_eq!(w.allocated, 1);
+        let chunk = w.read(usize::MAX, false).unwrap();
+        assert_eq!(chunk.offset, 0);
+        assert_eq!(&chunk.bytes[..], b"e");
+        assert_detached(&chunk, &fourth);
+    }
+
+    #[test]
+    fn defragment_isolates_gapped_spans() {
+        let mut x = Assembler::new();
+        for i in 0..2047u64 {
+            x.insert(i * 500, Bytes::from(vec![b'a'; 500]), 500)
+                .unwrap();
+        }
+        // Leave a 1-byte gap at 1_023_500 and insert two contiguous 1-byte chunks behind it so
+        // chunk 2,049 triggers compaction of both spans into fresh heap allocations.
+        x.insert(2047 * 500 + 1, Bytes::from_static(b"y"), 1)
+            .unwrap();
+        x.insert(2047 * 500 + 2, Bytes::from_static(b"z"), 1)
+            .unwrap();
+        assert_eq!(x.data.len(), 2);
+
+        // A second defragment must reuse the isolated heap-backed trailing span without copying.
+        let tail_ptr_before = x.data[1].bytes.as_ptr();
+        x.defragment(0);
+        assert_eq!(x.data[1].bytes.as_ptr(), tail_ptr_before);
+
+        let lead = x.read(usize::MAX, true).unwrap();
+        assert_eq!(lead.bytes.len(), 2047 * 500);
+        let lead_start = lead.bytes.as_ptr() as usize;
+        let lead_end = lead_start + lead.bytes.len();
+
+        // Fill the 1-byte gap and read the trailing 2-byte chunk; under a single shared
+        // defragment buffer `tail_ptr` lands directly at `lead_end` (inclusive).
+        x.insert(2047 * 500, Bytes::from_static(b"g"), 1).unwrap();
+        assert_eq!(&x.read(usize::MAX, true).unwrap().bytes[..], b"g");
+        let tail = x.read(usize::MAX, true).unwrap();
+        assert_eq!(&tail.bytes[..], b"yz");
+        let tail_ptr = tail.bytes.as_ptr() as usize;
+        assert!(
+            !(lead_start..=lead_end).contains(&tail_ptr),
+            "trailing gapped span must not share backing allocation with leading span"
+        );
+    }
+
+    #[test]
+    fn defragment_rechecks_utilization_after_overlap_trim() {
+        let mut x = Assembler::new();
+        let big = Bytes::from(vec![b'a'; 128 * 1024]);
+        let _pin = big.clone();
+        let orig_start = big.as_ptr() as usize;
+        let orig_end = orig_start + big.len();
+        x.insert(1, big, 128 * 1024).unwrap();
+        x.defragment(0);
+        assert_eq!(x.data.len(), 1);
+        assert!(x.data[0].defragmented);
+
+        // Overlap almost the entire defragmented buffer, leaving a 129-byte tail (>= 128).
+        let overlap_len = 128 * 1024 - 128;
+        x.insert(0, Bytes::from(vec![b'b'; overlap_len]), overlap_len)
+            .unwrap();
+        x.defragment(0);
+
+        let mut total = 0;
+        while let Some(chunk) = x.read(usize::MAX, true) {
+            total += chunk.bytes.len();
+            assert!(
+                !(orig_start..orig_end).contains(&(chunk.bytes.as_ptr() as usize)),
+                "trimmed defragmented buffer must not retain its 128 KiB allocation"
+            );
+        }
+        assert_eq!(total, 128 * 1024 + 1);
+    }
+
+    #[test]
+    fn defragment_honest_allocation_size_stops_iterative_shaving() {
+        let mut x = Assembler::new();
+        let big_len = 128 * 1024;
+        let big = Bytes::from(vec![b'a'; big_len]);
+        let _pin = big.clone();
+        let orig_start = big.as_ptr() as usize;
+        let orig_end = orig_start + big.len();
+        x.insert(0, big, big_len).unwrap();
+        x.defragment(0);
+
+        // Repeatedly shave 10% off the front across separate defragment passes. Because
+        // `allocation_size` stays honest instead of shrinking to `bytes.len()`, the buffer
+        // must be copied once its cumulative utilization drops below 5/6.
+        let mut trimmed = 0u64;
+        while (big_len as u64 - trimmed) > 512 {
+            let step = ((big_len as u64 - trimmed) / 10).max(1);
+            x.defragment(trimmed + step);
+            trimmed += step;
+        }
+        assert_eq!(x.data.len(), 1);
+        let tail_ptr = x.data[0].bytes.as_ptr() as usize;
+        assert!(
+            !(orig_start..orig_end).contains(&tail_ptr),
+            "iteratively shaved buffer must not retain its original 128 KiB allocation"
+        );
+    }
+
+    #[test]
+    fn partial_read_detaches_small_prefix_and_remainder() {
+        // 1. Small prefix read detaches the prefix while leaving the large remainder zero-copy.
+        let mut x = Assembler::new();
+        let buf = Bytes::from(vec![b'a'; 1400]);
+        let _pin1 = buf.clone();
+        let start = buf.as_ptr() as usize;
+        let end = start + buf.len();
+        x.insert(0, buf, 1400).unwrap();
+        let prefix = x.read(16, true).unwrap();
+        assert_eq!(prefix.bytes.len(), 16);
+        assert!(!(start..end).contains(&(prefix.bytes.as_ptr() as usize)));
+        let rem = x.read(usize::MAX, true).unwrap();
+        assert_eq!(rem.bytes.len(), 1384);
+        assert!((start..end).contains(&(rem.bytes.as_ptr() as usize)));
+        assert_eq!(x.allocated, 0);
+
+        // 2. Large prefix read keeps the prefix zero-copy and detaches the 1-byte remainder.
+        let mut y = Assembler::new();
+        let buf = Bytes::from(vec![b'b'; 1400]);
+        let _pin2 = buf.clone();
+        let start = buf.as_ptr() as usize;
+        let end = start + buf.len();
+        y.insert(0, buf, 1400).unwrap();
+        let prefix = y.read(1399, true).unwrap();
+        assert_eq!(prefix.bytes.len(), 1399);
+        assert!((start..end).contains(&(prefix.bytes.as_ptr() as usize)));
+        assert_eq!(y.allocated, 1);
+        let rem = y.read(usize::MAX, true).unwrap();
+        assert_eq!(&rem.bytes[..], b"b");
+        assert!(!(start..end).contains(&(rem.bytes.as_ptr() as usize)));
+        assert_eq!(y.allocated, 0);
+    }
+
+    #[test]
+    fn read_with_reads_prefix_in_place_and_detaches_small_remainder() {
+        let mut x = Assembler::new();
+        let buf = Bytes::from(vec![b'a'; 1400]);
+        let start = buf.as_ptr() as usize;
+        let end = start + buf.len();
+        x.insert(0, buf.clone(), 1400).unwrap();
+
+        // Reading a 16-byte prefix leaves the backing buffer untouched (pointer inside `buf`).
+        let mut out = [0u8; 16];
+        let n = x.read_with(out.len(), true, |off, s| {
+            assert_eq!(off, 0);
+            out.copy_from_slice(s);
+        });
+        assert_eq!(n, Some(16));
+        assert_eq!(&out, &[b'a'; 16]);
+        assert!((start..end).contains(&(x.data[0].bytes.as_ptr() as usize)));
+        assert_eq!(x.allocated, 1400);
+
+        // Reading another 1383 bytes shrinks the remainder to 1 byte, which must detach.
+        let mut bulk = Vec::new();
+        let n = x.read_with(1383, true, |off, s| {
+            assert_eq!(off, 16);
+            bulk.extend_from_slice(s);
+        });
+        assert_eq!(n, Some(1383));
+        assert_eq!(bulk.len(), 1383);
+        assert_eq!(x.allocated, 1);
+        assert!(!(start..end).contains(&(x.data[0].bytes.as_ptr() as usize)));
+
+        let mut last = Vec::new();
+        assert_eq!(
+            x.read_with(16, true, |off, s| {
+                assert_eq!(off, 1399);
+                last.extend_from_slice(s);
+            }),
+            Some(1)
+        );
+        assert_eq!(last, b"a");
+        assert_eq!(x.allocated, 0);
+    }
+
+    #[test]
+    fn read_with_zero_on_overlapping_frames_preserves_sorted_order() {
+        let mut x = Assembler::new();
+        x.insert(0, Bytes::from_static(b"01234"), 5).unwrap();
+        assert_eq!(&x.read(usize::MAX, true).unwrap().bytes[..], b"01234");
+
+        // Two overlapping frames both straddling `bytes_read = 5`.
+        x.insert(0, Bytes::from_static(b"0123456789"), 10).unwrap();
+        x.insert(3, Bytes::from_static(b"3456789abcdefghijklm"), 20)
+            .unwrap();
+        assert_sorted(&x);
+
+        let mut seen = None;
+        assert_eq!(
+            x.read_with(0, true, |off, s| seen = Some((off, s.len()))),
+            Some(0)
+        );
+        assert_eq!(seen, Some((5, 0)));
+        assert_sorted(&x);
+
+        // A later insert and full read must still work on the sorted deque.
+        x.insert(2, Bytes::from_static(b"234567"), 6).unwrap();
+        assert_sorted(&x);
+        let mut got = Vec::new();
+        while x
+            .read_with(usize::MAX, true, |_, s| got.extend_from_slice(s))
+            .is_some()
+        {}
+        assert_eq!(&got[..], b"56789abcdefghijklm");
+        assert_eq!(x.allocated, 0);
+        assert_eq!(x.buffered, 0);
+    }
+
+    #[test]
+    fn read_with_unordered_reports_chunk_offsets() {
+        let mut x = Assembler::new();
+        x.ensure_ordering(false).unwrap();
+        x.insert(10, Bytes::from_static(b"world"), 5).unwrap();
+        x.insert(0, Bytes::from_static(b"hello"), 5).unwrap();
+
+        let mut got = Vec::new();
+        while x
+            .read_with(3, false, |off, s| got.push((off, s.to_vec())))
+            .is_some()
+        {}
+        assert_eq!(
+            got,
+            vec![
+                (0, b"hel".to_vec()),
+                (3, b"lo".to_vec()),
+                (10, b"wor".to_vec()),
+                (13, b"ld".to_vec()),
+            ]
+        );
+        assert_eq!(x.allocated, 0);
+        assert_eq!(x.buffered, 0);
     }
 
     fn next_unordered(x: &mut Assembler) -> Chunk {

@@ -141,6 +141,9 @@ impl Endpoint {
     }
 
     /// Process an incoming UDP datagram
+    ///
+    /// Retained frames may slice into `data`. Pass a buffer sized to the datagram rather than a
+    /// slice split from a larger shared receive buffer.
     pub fn handle(
         &mut self,
         now: Instant,

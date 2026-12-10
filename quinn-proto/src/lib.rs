@@ -26,6 +26,8 @@ use std::{
     ops,
 };
 
+use bytes::Bytes;
+
 mod cid_queue;
 pub mod coding;
 mod constant_time;
@@ -335,3 +337,114 @@ const MAX_UDP_PAYLOAD: u16 = 65527;
 const TIMER_GRANULARITY: Duration = Duration::from_millis(1);
 /// Maximum number of streams that can be uniquely identified by a stream ID
 const MAX_STREAM_COUNT: u64 = 1 << 60;
+
+//
+// Buffer retention helpers
+//
+
+/// Detaches `data` from an oversized backing buffer, returning `(bytes, backing_size)`
+///
+/// Empty slices are replaced with `(Bytes::new(), 0)` so they never retain a backing allocation.
+pub(crate) fn detach_if_oversized(data: Bytes, backing_size: usize) -> (Bytes, usize) {
+    if data.is_empty() {
+        (Bytes::new(), 0)
+    } else if is_oversized_backing(data.len(), backing_size) {
+        let detached = Bytes::copy_from_slice(&data);
+        let len = detached.len();
+        (detached, len)
+    } else {
+        (data, backing_size)
+    }
+}
+
+/// Splits the first `len` bytes from `src`, detaching if oversized and returning
+/// `(prefix, backing_size)`
+///
+/// Returns `(Bytes::new(), 0)` when `len == 0`.
+pub(crate) fn split_prefix_detached(
+    src: &mut Bytes,
+    len: usize,
+    backing_size: usize,
+) -> (Bytes, usize) {
+    if len == 0 {
+        (Bytes::new(), 0)
+    } else if is_oversized_backing(len, backing_size) {
+        // Copy and `advance` instead of `split_to` to avoid a temporary refcount increment + drop.
+        use bytes::Buf as _;
+        let detached = Bytes::copy_from_slice(&src[..len]);
+        src.advance(len);
+        (detached, len)
+    } else {
+        (src.split_to(len), backing_size)
+    }
+}
+
+/// Backing allocation size of a `len`-byte slice after applying [`detach_if_oversized`]
+pub(crate) fn backing_size_after_detach(len: usize, backing_size: usize) -> usize {
+    if len == 0 || is_oversized_backing(len, backing_size) {
+        len
+    } else {
+        backing_size
+    }
+}
+
+/// Whether a slice of `len` bytes occupies less than half of its `backing_size` allocation
+pub(crate) fn is_oversized_backing(len: usize, backing_size: usize) -> bool {
+    len.saturating_mul(2) < backing_size
+}
+
+#[cfg(test)]
+mod buffer_tests {
+    use bytes::Bytes;
+
+    use super::{backing_size_after_detach, detach_if_oversized, split_prefix_detached};
+
+    #[test]
+    fn detach_if_oversized_copies_only_underutilized_slices() {
+        let packet = Bytes::from(vec![0xABu8; 1440]);
+        let small = packet.slice(0..1);
+        let small_ptr = small.as_ptr();
+        let (detached, backing_size) = detach_if_oversized(small, packet.len());
+        assert_eq!(&detached[..], &[0xAB]);
+        assert_eq!(backing_size, 1);
+        assert_eq!(backing_size_after_detach(1, packet.len()), 1);
+        assert_ne!(detached.as_ptr(), small_ptr);
+
+        // Exact 50% utilization (2x backing size) stays zero-copy.
+        let half = packet.slice(0..720);
+        let half_ptr = half.as_ptr();
+        let (kept, backing_size) = detach_if_oversized(half, packet.len());
+        assert_eq!(kept.len(), 720);
+        assert_eq!(backing_size, 1440);
+        assert_eq!(backing_size_after_detach(720, packet.len()), 1440);
+        assert_eq!(kept.as_ptr(), half_ptr);
+
+        // An advanced-to-empty slice is replaced with static empty `Bytes::new()`.
+        let mut advanced_empty = packet.clone();
+        bytes::Buf::advance(&mut advanced_empty, packet.len());
+        let (empty, backing_size) = detach_if_oversized(advanced_empty, packet.len());
+        assert!(empty.is_empty());
+        assert_eq!(backing_size, 0);
+        assert_eq!(backing_size_after_detach(0, packet.len()), 0);
+        assert_eq!(empty.as_ptr(), Bytes::new().as_ptr());
+
+        let mut src = packet.clone();
+        let (empty, backing_size) = split_prefix_detached(&mut src, 0, packet.len());
+        assert!(empty.is_empty());
+        assert_eq!(backing_size, 0);
+        assert_eq!(empty.as_ptr(), Bytes::new().as_ptr());
+
+        let (small, backing_size) = split_prefix_detached(&mut src, 16, packet.len());
+        assert_eq!(small.len(), 16);
+        assert_eq!(backing_size, 16);
+        assert_ne!(small.as_ptr(), packet.as_ptr());
+        assert_eq!(src.len(), 1424);
+
+        let rem_ptr = src.as_ptr();
+        let (large, backing_size) = split_prefix_detached(&mut src, 720, packet.len());
+        assert_eq!(large.len(), 720);
+        assert_eq!(backing_size, packet.len());
+        assert_eq!(large.as_ptr(), rem_ptr);
+        assert_eq!(src.len(), 704);
+    }
+}

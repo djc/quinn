@@ -253,7 +253,7 @@ impl StreamsState {
     pub(crate) fn received(
         &mut self,
         frame: frame::Stream,
-        payload_len: usize,
+        allocation_size: usize,
     ) -> Result<ShouldTransmit, TransportError> {
         let id = frame.id;
         self.validate_receive_id(id).inspect_err(|_| {
@@ -277,7 +277,7 @@ impl StreamsState {
         }
 
         let (new_bytes, closed) =
-            rs.ingest(frame, payload_len, self.data_recvd, self.local_max_data)?;
+            rs.ingest(frame, allocation_size, self.data_recvd, self.local_max_data)?;
         self.data_recvd = self.data_recvd.saturating_add(new_bytes);
 
         if !rs.stopped {
