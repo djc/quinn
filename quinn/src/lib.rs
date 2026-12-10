@@ -37,6 +37,25 @@
 //! authority. If this is infeasible--for example, if servers are short-lived or not associated
 //! with a domain name--then as with TLS, self-signed certificates can be used to provide
 //! encryption alone.
+//!
+//! # QUIC version 2
+//!
+//! Servers using the built-in rustls adapter accept version 2 by default. Clients start with
+//! version 1 by default. To allow version 2 for outgoing connections, include
+//! [`QUIC_VERSION_2`] in the endpoint's supported versions. After a Version Negotiation
+//! packet, a client can start one new attempt on a locally supported alternative and
+//! authenticate the choice in a new TLS handshake. This can add a round trip. To send a version
+//! 2 Initial on the first attempt, also select it in the client configuration:
+//!
+//! ```
+//! # fn configure(endpoint: &mut quinn::EndpointConfig, client: &mut quinn::ClientConfig) {
+//! endpoint.supported_versions(vec![1, quinn::QUIC_VERSION_2]);
+//! client.version(quinn::QUIC_VERSION_2);
+//! # }
+//! ```
+//!
+//! With the built-in rustls adapter, version 2 uses a full TLS handshake with resumption
+//! and 0-RTT disabled.
 #![warn(missing_docs)]
 
 use std::pin::Pin;
@@ -61,10 +80,10 @@ pub use proto::{
     AckFrequencyConfig, ApplicationClose, Chunk, ClientConfig, ClosedStream, ConfigError,
     ConnectError, ConnectionClose, ConnectionError, ConnectionId, ConnectionIdGenerator,
     ConnectionStats, Dir, EcnCodepoint, EndpointConfig, FrameStats, FrameType, IdleTimeout,
-    InvalidCid, MtuDiscoveryConfig, NoneTokenLog, NoneTokenStore, PathStats, RttEstimator,
-    ServerConfig, Side, StdSystemTime, StreamId, TimeSource, TokenLog, TokenMemoryCache,
-    TokenReuseError, TokenStore, Transmit, TransportConfig, TransportErrorCode, UdpStats,
-    ValidationTokenConfig, VarInt, VarIntBoundsExceeded, Written, congestion, crypto,
+    InvalidCid, MtuDiscoveryConfig, NoneTokenLog, NoneTokenStore, PathStats, QUIC_VERSION_2,
+    RttEstimator, ServerConfig, Side, StdSystemTime, StreamId, TimeSource, TokenLog,
+    TokenMemoryCache, TokenReuseError, TokenStore, Transmit, TransportConfig, TransportErrorCode,
+    UdpStats, ValidationTokenConfig, VarInt, VarIntBoundsExceeded, Written, congestion, crypto,
 };
 #[cfg(feature = "qlog")]
 pub use proto::{QlogConfig, QlogStream};

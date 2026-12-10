@@ -2,7 +2,10 @@ use std::{fmt, net::SocketAddr};
 
 use bytes::{Buf, BufMut, BytesMut};
 
-use crate::{Instant, MAX_CID_SIZE, ResetToken, coding::BufExt, packet::PartialDecode};
+use crate::{
+    ConnectError, Connection, Instant, MAX_CID_SIZE, ResetToken, coding::BufExt,
+    packet::PartialDecode,
+};
 
 /// Events sent from an Endpoint to a Connection
 #[derive(Debug)]
@@ -14,6 +17,8 @@ pub(crate) enum ConnectionEventInner {
     Datagram(DatagramConnectionEvent),
     /// New connection identifiers have been issued for the Connection
     NewIdentifiers(Vec<IssuedCid>, Instant),
+    /// Replace the client handshake after receiving a Version Negotiation packet
+    ReplaceHandshake(Instant, Result<Box<Connection>, ConnectError>),
 }
 
 /// Variant of [`ConnectionEventInner`].
@@ -58,6 +63,8 @@ pub(crate) enum EndpointEventInner {
     /// Stop routing connection ID for this sequence number to the connection
     /// When `bool == true`, a new connection ID will be issued to peer
     RetireConnectionId(Instant, u64, bool),
+    /// Start a new client handshake under the same logical connection
+    RetryVersion(Instant, u32),
 }
 
 /// Protocol-level identifier for a connection.

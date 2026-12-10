@@ -16,8 +16,8 @@ use rand::{Rng, RngExt, seq::SliceRandom as _};
 use thiserror::Error;
 
 use crate::{
-    LOC_CID_COUNT, MAX_CID_SIZE, MAX_STREAM_COUNT, RESET_TOKEN_SIZE, ResetToken, Side,
-    TIMER_GRANULARITY, TransportError, VarInt,
+    LOC_CID_COUNT, MAX_CID_SIZE, MAX_STREAM_COUNT, QUIC_VERSION_2, RESET_TOKEN_SIZE, ResetToken,
+    Side, TIMER_GRANULARITY, TransportError, VarInt,
     cid_generator::ConnectionIdGenerator,
     cid_queue::CidQueue,
     coding::{BufExt, BufMutExt, UnexpectedEnd},
@@ -67,7 +67,7 @@ macro_rules! apply_params {
 macro_rules! make_struct {
     {$($(#[$doc:meta])* $name:ident ($id:ident) = $default:expr,)*} => {
         /// Transport parameters used to negotiate connection-level preferences between peers
-        #[derive(Debug, Copy, Clone, Eq, PartialEq)]
+        #[derive(Clone, Debug, Eq, PartialEq)]
         pub struct TransportParameters {
             $($(#[$doc])* pub(crate) $name : VarInt,)*
 
@@ -88,6 +88,9 @@ macro_rules! make_struct {
             /// If a value is provided, it implies that the endpoint supports QUIC Acknowledgement
             /// Frequency
             pub(crate) min_ack_delay: Option<VarInt>,
+
+            /// Authenticated version information for this handshake
+            pub(crate) version_information: Option<VersionInformation>,
 
             // Server-only
             /// The value of the Destination Connection ID field from the first Initial packet sent
@@ -126,6 +129,7 @@ macro_rules! make_struct {
                     initial_src_cid: None,
                     grease_quic_bit: false,
                     min_ack_delay: None,
+                    version_information: None,
 
                     original_dst_cid: None,
                     retry_src_cid: None,
@@ -148,6 +152,7 @@ impl TransportParameters {
         cid_gen: &dyn ConnectionIdGenerator,
         initial_src_cid: ConnectionId,
         server_config: Option<&ServerConfig>,
+        version_information: Option<VersionInformation>,
         rng: &mut impl Rng,
     ) -> Self {
         Self {
@@ -174,6 +179,7 @@ impl TransportParameters {
             min_ack_delay: Some(
                 VarInt::from_u64(u64::try_from(TIMER_GRANULARITY.as_micros()).unwrap()).unwrap(),
             ),
+            version_information,
             grease_transport_parameter: Some(ReservedTransportParameter::random(rng)),
             write_order: Some({
                 let mut order = std::array::from_fn(|i| i as u8);
@@ -181,6 +187,18 @@ impl TransportParameters {
                 order
             }),
             ..Self::default()
+        }
+    }
+
+    pub(crate) fn validate_version_information(&self, version: u32) -> Result<(), TransportError> {
+        match &self.version_information {
+            Some(info) if info.chosen != version => Err(TransportError::VERSION_NEGOTIATION_ERROR(
+                "peer chose a different QUIC version",
+            )),
+            None if version == QUIC_VERSION_2 => Err(TransportError::TRANSPORT_PARAMETER_ERROR(
+                "version information missing for QUIC version 2",
+            )),
+            _ => Ok(()),
         }
     }
 
@@ -210,6 +228,51 @@ impl TransportParameters {
     /// b) LOC_CID_COUNT used locally
     pub(crate) fn issue_cids_limit(&self) -> u64 {
         self.active_connection_id_limit.0.min(LOC_CID_COUNT)
+    }
+}
+
+/// Version Information carried in authenticated TLS transport parameters (RFC 9368 §3).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct VersionInformation {
+    pub(crate) chosen: u32,
+    pub(crate) available: Vec<u32>,
+}
+
+impl VersionInformation {
+    pub(crate) fn for_endpoint(chosen: u32, supported: &[u32], side: Side) -> Option<Self> {
+        if !matches!(chosen, 1 | QUIC_VERSION_2) || !supported.contains(&QUIC_VERSION_2) {
+            return None;
+        }
+
+        let available = if side.is_server() {
+            supported
+                .iter()
+                .copied()
+                .filter(|version| matches!(*version, 1 | QUIC_VERSION_2))
+                .collect()
+        } else {
+            // The client only advertises the version it can use for this Initial (RFC 9368 §2.3).
+            vec![chosen]
+        };
+        Some(Self { chosen, available })
+    }
+
+    fn read(side: Side, mut r: impl Buf) -> Result<Self, Error> {
+        if r.remaining() < 4 || !r.remaining().is_multiple_of(4) {
+            return Err(Error::Malformed);
+        }
+
+        let chosen = r.get_u32();
+        let available: Vec<_> = (0..r.remaining() / 4).map(|_| r.get_u32()).collect();
+
+        // `side` is the receiver, so a server is reading the client's preferences.
+        if chosen == 0
+            || available.contains(&0)
+            || (side.is_server() && !available.contains(&chosen))
+        {
+            return Err(Error::IllegalValue);
+        }
+        Ok(Self { chosen, available })
     }
 }
 
@@ -381,6 +444,16 @@ impl TransportParameters {
                         w.write(x);
                     }
                 }
+                TransportParameterId::VersionInformation => {
+                    if let Some(info) = &self.version_information {
+                        w.write_var(id as u64);
+                        w.write_var(4 * (1 + info.available.len() as u64));
+                        w.put_u32(info.chosen);
+                        for &version in &info.available {
+                            w.put_u32(version);
+                        }
+                    }
+                }
                 id => {
                     macro_rules! write_params {
                         {$($(#[$doc:meta])* $name:ident ($id:ident) = $default:expr,)*} => {
@@ -485,6 +558,12 @@ impl TransportParameters {
                         return Err(Error::Malformed);
                     }
                     params.min_ack_delay = Some(r.get()?);
+                }
+                TransportParameterId::VersionInformation => {
+                    if params.version_information.is_some() {
+                        return Err(Error::Malformed);
+                    }
+                    params.version_information = Some(VersionInformation::read(side, r.take(len))?);
                 }
                 _ => {
                     macro_rules! parse {
@@ -640,6 +719,8 @@ pub(crate) enum TransportParameterId {
     ActiveConnectionIdLimit = 0x0E,
     InitialSourceConnectionId = 0x0F,
     RetrySourceConnectionId = 0x10,
+    // https://www.rfc-editor.org/rfc/rfc9368.html#section-10.1
+    VersionInformation = 0x11,
 
     // Smallest possible ID of reserved transport parameter https://datatracker.ietf.org/doc/html/rfc9000#section-22.3
     ReservedTransportParameter = 0x1B,
@@ -656,7 +737,7 @@ pub(crate) enum TransportParameterId {
 
 impl TransportParameterId {
     /// Array with all supported transport parameter IDs
-    const SUPPORTED: [Self; 21] = [
+    const SUPPORTED: [Self; 22] = [
         Self::MaxIdleTimeout,
         Self::MaxUdpPayloadSize,
         Self::InitialMaxData,
@@ -676,6 +757,7 @@ impl TransportParameterId {
         Self::OriginalDestinationConnectionId,
         Self::InitialSourceConnectionId,
         Self::RetrySourceConnectionId,
+        Self::VersionInformation,
         Self::GreaseQuicBit,
         Self::MinAckDelayDraft07,
     ];
@@ -715,6 +797,7 @@ impl TryFrom<u64> for TransportParameterId {
             }
             id if Self::InitialSourceConnectionId == id => Self::InitialSourceConnectionId,
             id if Self::RetrySourceConnectionId == id => Self::RetrySourceConnectionId,
+            id if Self::VersionInformation == id => Self::VersionInformation,
             id if Self::GreaseQuicBit == id => Self::GreaseQuicBit,
             id if Self::MinAckDelayDraft07 == id => Self::MinAckDelayDraft07,
             _ => return Err(()),
@@ -739,6 +822,70 @@ mod test {
     use rand::TryRng;
 
     use super::*;
+
+    #[test]
+    fn quic_version_information_decode_validation() {
+        fn decode(side: Side, field: &[u8]) -> Result<TransportParameters, Error> {
+            let mut buf = vec![0x11, u8::try_from(field.len()).unwrap()];
+            buf.extend_from_slice(field);
+            TransportParameters::read(side, &mut buf.as_slice())
+        }
+
+        for field in [&[][..], &[0, 0, 0], &[0, 0, 0, 1, 0]] {
+            assert_eq!(decode(Side::Server, field), Err(Error::Malformed));
+        }
+        for field in [
+            &[0, 0, 0, 0, 0, 0, 0, 1][..],
+            &[0, 0, 0, 1, 0, 0, 0, 0],
+            &[0, 0, 0, 1, 0, 0, 0, 2],
+            &[0, 0, 0, 1],
+        ] {
+            assert_eq!(decode(Side::Server, field), Err(Error::IllegalValue));
+        }
+        assert_eq!(
+            decode(Side::Client, &[0, 0, 0, 1])
+                .unwrap()
+                .version_information,
+            Some(VersionInformation {
+                chosen: 1,
+                available: Vec::new(),
+            })
+        );
+        let duplicate = [0x11, 4, 0, 0, 0, 1, 0x11, 4, 0, 0, 0, 1];
+        assert_eq!(
+            TransportParameters::read(Side::Client, &mut duplicate.as_slice()),
+            Err(Error::Malformed)
+        );
+    }
+
+    #[test]
+    fn quic_version_information_preserves_client_order_and_accepts_either_server_order() {
+        for available in [[1, QUIC_VERSION_2], [QUIC_VERSION_2, 1]] {
+            let info = VersionInformation {
+                chosen: QUIC_VERSION_2,
+                available: available.into(),
+            };
+            let params = TransportParameters {
+                version_information: Some(info),
+                ..TransportParameters::default()
+            };
+            let mut wire = Vec::new();
+            params.write(&mut wire);
+            assert_eq!(wire[0..2], [0x11, 12]);
+            assert_eq!(wire[2..6], QUIC_VERSION_2.to_be_bytes());
+            assert_eq!(wire[6..10], available[0].to_be_bytes());
+            assert_eq!(wire[10..14], available[1].to_be_bytes());
+            for side in [Side::Server, Side::Client] {
+                let peer = TransportParameters::read(side, &mut wire.as_slice()).unwrap();
+                assert_eq!(peer, params);
+                assert!(peer.validate_version_information(QUIC_VERSION_2).is_ok());
+                assert_eq!(
+                    peer.validate_version_information(1).unwrap_err().code,
+                    crate::TransportErrorCode::VERSION_NEGOTIATION_ERROR
+                );
+            }
+        }
+    }
 
     #[test]
     fn coding() {

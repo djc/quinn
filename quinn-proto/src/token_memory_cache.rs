@@ -1,7 +1,7 @@
 //! Storing tokens sent from servers in NEW_TOKEN frames and using them in subsequent connections
 
 use std::{
-    collections::{HashMap, VecDeque, hash_map},
+    collections::{HashMap, VecDeque},
     sync::{Arc, Mutex},
 };
 
@@ -13,6 +13,9 @@ use crate::token::TokenStore;
 
 /// `TokenStore` implementation that stores up to `N` tokens per server name for up to a
 /// limited number of server names, in-memory
+///
+/// The per-server limit is shared across versions. Tokens are only retrieved for the version
+/// they were stored with.
 #[derive(Debug)]
 pub struct TokenMemoryCache(Mutex<State>);
 
@@ -28,13 +31,21 @@ impl TokenMemoryCache {
 
 impl TokenStore for TokenMemoryCache {
     fn insert(&self, server_name: &str, token: Bytes) {
-        trace!(%server_name, "storing token");
-        self.0.lock().unwrap().store(server_name, token)
+        self.insert_for_version(server_name, 1, token);
     }
 
     fn take(&self, server_name: &str) -> Option<Bytes> {
-        let token = self.0.lock().unwrap().take(server_name);
-        trace!(%server_name, found=%token.is_some(), "taking token");
+        self.take_for_version(server_name, 1)
+    }
+
+    fn insert_for_version(&self, server_name: &str, version: u32, token: Bytes) {
+        trace!(%server_name, version, "storing token");
+        self.0.lock().unwrap().store(server_name, version, token);
+    }
+
+    fn take_for_version(&self, server_name: &str, version: u32) -> Option<Bytes> {
+        let token = self.0.lock().unwrap().take(server_name, version);
+        trace!(%server_name, version, found=%token.is_some(), "taking token");
         token
     }
 }
@@ -66,63 +77,52 @@ impl State {
         }
     }
 
-    fn store(&mut self, server_name: &str, token: Bytes) {
-        if self.max_server_names == 0 {
-            // the rest of this method assumes that we can always insert a new entry so long as
-            // we're willing to evict a pre-existing entry. thus, an entry limit of 0 is an edge
-            // case we must short-circuit on now.
+    fn store(&mut self, server_name: &str, version: u32, token: Bytes) {
+        if self.max_server_names == 0 || self.max_tokens_per_server == 0 {
             return;
         }
-        if self.max_tokens_per_server == 0 {
-            // similarly to above, the rest of this method assumes that we can always push a new
-            // token to a queue so long as we're willing to evict a pre-existing token, so we
-            // short-circuit on the edge case of a token limit of 0.
+
+        if let Some(&slot) = self.lookup.get(server_name) {
+            let tokens = &mut self.lru.get_mut(slot).tokens;
+            if tokens.len() >= self.max_tokens_per_server {
+                debug_assert_eq!(tokens.len(), self.max_tokens_per_server);
+                tokens.pop_front();
+            }
+            tokens.push_back((version, token));
             return;
+        }
+
+        if self.lru.len() >= self.max_server_names {
+            // A full cache with a positive capacity always has an entry to evict.
+            let slot = self.lru.lru().unwrap();
+            let entry = self.lru.remove(slot);
+            let removed = self.lookup.remove(&entry.server_name);
+            debug_assert!(removed.is_some());
         }
 
         let server_name = Arc::<str>::from(server_name);
-        match self.lookup.entry(server_name.clone()) {
-            hash_map::Entry::Occupied(hmap_entry) => {
-                // key already exists, push the new token to its token queue
-                let tokens = &mut self.lru.get_mut(*hmap_entry.get()).tokens;
-                if tokens.len() >= self.max_tokens_per_server {
-                    debug_assert!(tokens.len() == self.max_tokens_per_server);
-                    tokens.pop_front().unwrap();
-                }
-                tokens.push_back(token);
-            }
-            hash_map::Entry::Vacant(hmap_entry) => {
-                // key does not yet exist, create a new one, evicting the oldest if necessary
-                let removed_key = if self.lru.len() >= self.max_server_names {
-                    // unwrap safety: max_server_names is > 0, so there's at least one entry, so
-                    //                lru() is some
-                    Some(self.lru.remove(self.lru.lru().unwrap()).server_name)
-                } else {
-                    None
-                };
-
-                hmap_entry.insert(self.lru.insert(CacheEntry::new(server_name, token)));
-
-                // for borrowing reasons, we must defer removing the evicted hmap entry to here
-                if let Some(removed_slot) = removed_key {
-                    let removed = self.lookup.remove(&removed_slot);
-                    debug_assert!(removed.is_some());
-                }
-            }
-        };
+        let slot = self.lru.insert(CacheEntry {
+            server_name: server_name.clone(),
+            tokens: VecDeque::from([(version, token)]),
+        });
+        self.lookup.insert(server_name, slot);
     }
 
-    fn take(&mut self, server_name: &str) -> Option<Bytes> {
-        let slab_key = *self.lookup.get(server_name)?;
+    fn take(&mut self, server_name: &str, version: u32) -> Option<Bytes> {
+        let slot = *self.lookup.get(server_name)?;
+        let position = self
+            .lru
+            .peek(slot)
+            .tokens
+            .iter()
+            .position(|(stored_version, _)| *stored_version == version)?;
 
-        // pop from entry's token queue
-        let entry = self.lru.get_mut(slab_key);
-        // unwrap safety: we never leave tokens empty
-        let token = entry.tokens.pop_front().unwrap();
+        // Update recency only for a hit. The position came from the same queue above.
+        let entry = self.lru.get_mut(slot);
+        let (_, token) = entry.tokens.remove(position).unwrap();
 
         if entry.tokens.is_empty() {
-            // token stack emptied, remove entry
-            self.lru.remove(slab_key);
+            self.lru.remove(slot);
             self.lookup.remove(server_name);
         }
 
@@ -135,28 +135,38 @@ impl State {
 struct CacheEntry {
     server_name: Arc<str>,
     // invariant: tokens is never empty
-    tokens: VecDeque<Bytes>,
-}
-
-impl CacheEntry {
-    /// Construct with a single token
-    fn new(server_name: Arc<str>, token: Bytes) -> Self {
-        let mut tokens = VecDeque::new();
-        tokens.push_back(token);
-        Self {
-            server_name,
-            tokens,
-        }
-    }
+    tokens: VecDeque<(u32, Bytes)>,
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
 
-    use super::*;
     use rand::prelude::*;
     use rand_pcg::Pcg32;
+
+    use super::*;
+    use crate::QUIC_VERSION_2;
+
+    #[test]
+    fn cache_eviction_after_versioned_lookup() {
+        let cache = TokenMemoryCache::new(2, 2);
+        let v1_token = Bytes::from_static(b"v1");
+        let v2_token = Bytes::from_static(b"v2");
+        cache.insert("older", v1_token.clone());
+        cache.insert_for_version("older", QUIC_VERSION_2, v2_token.clone());
+        cache.insert("newer", Bytes::from_static(b"other server"));
+
+        assert_eq!(cache.take("older"), Some(v1_token));
+        assert!(cache.take_for_version("newer", QUIC_VERSION_2).is_none());
+        cache.insert("replacement", Bytes::from_static(b"new server"));
+
+        assert!(cache.take("newer").is_none());
+        assert_eq!(
+            cache.take_for_version("older", QUIC_VERSION_2),
+            Some(v2_token)
+        );
+    }
 
     fn new_rng() -> impl Rng {
         Pcg32::new(0xdeadbeefdeadbeef, 0xdeadbeefdeadbeef)

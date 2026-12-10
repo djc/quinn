@@ -18,8 +18,8 @@ use thiserror::Error;
 use tracing::{debug, error, trace, warn};
 
 use crate::{
-    Duration, INITIAL_MTU, Instant, MAX_CID_SIZE, MIN_INITIAL_SIZE, RESET_TOKEN_SIZE, ResetToken,
-    Side, Transmit, TransportConfig, TransportError,
+    Duration, INITIAL_MTU, Instant, MAX_CID_SIZE, MIN_INITIAL_SIZE, QUIC_VERSION_2,
+    RESET_TOKEN_SIZE, ResetToken, Side, Transmit, TransportError,
     cid_generator::ConnectionIdGenerator,
     coding::BufMutExt,
     config::{ClientConfig, EndpointConfig, ServerConfig},
@@ -35,7 +35,7 @@ use crate::{
         EndpointEvent, EndpointEventInner, IssuedCid,
     },
     token::{IncomingToken, InvalidRetryTokenError, Token, TokenPayload},
-    transport_parameters::{PreferredAddress, TransportParameters},
+    transport_parameters::{PreferredAddress, TransportParameters, VersionInformation},
 };
 
 /// The main entry point to the library
@@ -107,7 +107,14 @@ impl Endpoint {
         use EndpointEventInner::*;
         match event.0 {
             NeedIdentifiers(now, n) => {
+                self.connections[ch].version_retry = None;
                 return Some(self.send_new_identifiers(now, ch, n));
+            }
+            RetryVersion(now, version) => {
+                let retry = self.retry_version(now, ch, version).map(Box::new);
+                return Some(ConnectionEvent(ConnectionEventInner::ReplaceHandshake(
+                    now, retry,
+                )));
             }
             ResetToken(remote, token) => {
                 if let Some(old) = self.connections[ch].reset_token.replace((remote, token)) {
@@ -152,10 +159,11 @@ impl Endpoint {
     ) -> Option<DatagramEvent> {
         // Partially decode packet or short-circuit if unable
         let datagram_len = data.len();
+        let addresses = FourTuple { remote, local_ip };
         let event = match PartialDecode::new(
             data,
             &FixedLengthConnectionIdParser::new(self.local_cid_generator.cid_len()),
-            &self.config.supported_versions,
+            self.config.packet_versions(),
             self.config.grease_quic_bit,
         ) {
             Ok((first_decode, remaining)) => DatagramConnectionEvent {
@@ -170,40 +178,14 @@ impl Endpoint {
                 dst_cid,
                 version,
             }) => {
-                if self.server_config.is_none() {
-                    debug!("dropping packet with unsupported version");
-                    return None;
-                }
-                // RFC 9000 §5.2.2: "Servers MUST drop smaller packets that specify unsupported
-                // versions." Responding to short packets would let a spoofed source elicit a
-                // Version Negotiation packet larger than the datagram that triggered it.
-                if datagram_len < MIN_INITIAL_SIZE as usize {
-                    debug!("dropping short packet with unsupported version");
-                    return None;
-                }
-                trace!("sending version negotiation");
-                // Negotiate versions
-                Header::VersionNegotiate {
-                    random: self.rng.random::<u8>() | 0x40,
-                    src_cid: dst_cid,
-                    dst_cid: src_cid,
-                }
-                .encode(buf);
-                // Grease with a reserved version
-                buf.write::<u32>(match version {
-                    0x0a1a_2a3a => 0x0a1a_2a4a,
-                    _ => 0x0a1a_2a3a,
-                });
-                for &version in &self.config.supported_versions {
-                    buf.write(version);
-                }
-                return Some(DatagramEvent::Response(Transmit {
-                    destination: remote,
-                    ecn: None,
-                    size: buf.len(),
-                    segment_size: None,
-                    src_ip: local_ip,
-                }));
+                return self.version_negotiation(
+                    addresses,
+                    datagram_len,
+                    version,
+                    src_cid,
+                    dst_cid,
+                    buf,
+                );
             }
             Err(e) => {
                 trace!("malformed header: {}", e);
@@ -211,7 +193,6 @@ impl Endpoint {
             }
         };
 
-        let addresses = FourTuple { remote, local_ip };
         let dst_cid = event.first_decode.dst_cid();
 
         if let Some(route_to) = self.index.get(&addresses, &event.first_decode) {
@@ -219,6 +200,13 @@ impl Endpoint {
             match route_to {
                 RouteDatagramTo::Incoming(incoming_idx) => {
                     let incoming_buffer = &mut self.incoming_buffers[incoming_idx];
+                    if event
+                        .first_decode
+                        .version()
+                        .is_some_and(|version| version != incoming_buffer.version)
+                    {
+                        return None;
+                    }
                     let config = &incoming_buffer.server_config;
 
                     if incoming_buffer
@@ -242,9 +230,19 @@ impl Endpoint {
                     ConnectionEvent(ConnectionEventInner::Datagram(event)),
                 )),
             }
-        } else if event.first_decode.initial_header().is_some() {
-            // Potentially create a new connection
-
+        } else if let Some(header) = event.first_decode.initial_header() {
+            // Apply the live server's version policy only to new connections.
+            if header.version == QUIC_VERSION_2 && !self.server_versions().contains(&header.version)
+            {
+                return self.version_negotiation(
+                    addresses,
+                    datagram_len,
+                    header.version,
+                    header.src_cid,
+                    dst_cid,
+                    buf,
+                );
+            }
             self.handle_first_packet(datagram_len, event, addresses, buf)
         } else if event.first_decode.has_long_header() {
             debug!(
@@ -266,6 +264,53 @@ impl Endpoint {
             self.stateless_reset(now, datagram_len, addresses, dst_cid, buf)
                 .map(DatagramEvent::Response)
         }
+    }
+
+    fn version_negotiation(
+        &mut self,
+        addresses: FourTuple,
+        datagram_len: usize,
+        version: u32,
+        src_cid: ConnectionId,
+        dst_cid: ConnectionId,
+        buf: &mut Vec<u8>,
+    ) -> Option<DatagramEvent> {
+        self.server_config.as_ref()?;
+        // RFC 9000 §5.2.2: drop small datagrams with unsupported versions.
+        if datagram_len < MIN_INITIAL_SIZE as usize {
+            debug!("dropping short packet with unsupported version");
+            return None;
+        }
+        trace!("sending version negotiation");
+        Header::VersionNegotiate {
+            random: self.rng.random::<u8>() | 0x40,
+            src_cid: dst_cid,
+            dst_cid: src_cid,
+        }
+        .encode(buf);
+        // Grease with a reserved version.
+        buf.write::<u32>(match version {
+            0x0a1a_2a3a => 0x0a1a_2a4a,
+            _ => 0x0a1a_2a3a,
+        });
+        for &version in self.server_versions() {
+            buf.write(version);
+        }
+        Some(DatagramEvent::Response(Transmit {
+            destination: addresses.remote,
+            ecn: None,
+            size: buf.len(),
+            segment_size: None,
+            src_ip: addresses.local_ip,
+        }))
+    }
+
+    fn server_versions(&self) -> &[u32] {
+        self.config.server_versions(
+            self.server_config
+                .as_ref()
+                .is_some_and(|server| server.crypto.supports_quic_v2()),
+        )
     }
 
     fn stateless_reset(
@@ -344,50 +389,141 @@ impl Endpoint {
         if remote.port() == 0 || remote.ip().is_unspecified() {
             return Err(ConnectError::InvalidRemoteAddress(remote));
         }
-        if !self.config.supported_versions.contains(&config.version) {
+        if !self.config.client_versions().contains(&config.version) {
             return Err(ConnectError::UnsupportedVersion);
         }
 
-        let remote_id = (config.initial_dst_cid_provider)();
-        trace!(initial_dcid = %remote_id);
-
         let ch = ConnectionHandle(self.connections.vacant_key());
-        let loc_cid = self.new_cid(RouteDatagramTo::Connection(ch));
-        let params = TransportParameters::new(
-            &config.transport,
-            &self.config,
-            self.local_cid_generator.as_ref(),
-            loc_cid,
-            None,
-            &mut self.rng,
-        );
-        let tls = config
-            .crypto
-            .start_session(config.version, server_name, &params)
-            .inspect_err(|_| {
-                // Remove just issued connection id
-                self.index.connection_ids.remove(&loc_cid);
-            })?;
-
-        let conn = self.add_connection(
+        let attempt = self.start_client_attempt(now, ch, &config, remote, server_name, None)?;
+        self.register_connection(
             ch,
-            config.version,
-            remote_id,
-            loc_cid,
-            remote_id,
+            attempt.initial_dst_cid,
+            attempt.local_cid,
+            None,
             FourTuple {
                 remote,
                 local_ip: None,
             },
-            now,
-            tls,
-            config.transport,
-            SideArgs::Client {
-                token_store: config.token_store,
+            Side::Client,
+        );
+        let versions = self.config.client_versions();
+        if matches!(config.version, 1 | QUIC_VERSION_2)
+            && versions.contains(&1)
+            && versions.contains(&QUIC_VERSION_2)
+        {
+            self.connections[ch].version_retry = Some(ClientVersionRetry {
+                config,
                 server_name: server_name.into(),
+            });
+        }
+        Ok((ch, attempt.connection))
+    }
+
+    fn retry_version(
+        &mut self,
+        now: Instant,
+        ch: ConnectionHandle,
+        version: u32,
+    ) -> Result<Connection, ConnectError> {
+        if self.cids_exhausted() {
+            return Err(ConnectError::CidsExhausted);
+        }
+        let meta = &mut self.connections[ch];
+        let Some(ClientVersionRetry {
+            mut config,
+            server_name,
+        }) = meta.version_retry.take()
+        else {
+            return Err(ConnectError::UnsupportedVersion);
+        };
+        let previous = PreviousClientAttempt {
+            version: config.version,
+            initial_dst_cid: meta.init_cid,
+        };
+        let remote = meta.addresses.remote;
+        config.version = version;
+        let attempt =
+            self.start_client_attempt(now, ch, &config, remote, &server_name, Some(previous))?;
+
+        let meta = &mut self.connections[ch];
+        meta.init_cid = attempt.initial_dst_cid;
+        if let Some(old_cid) = meta.loc_cids.insert(0, attempt.local_cid) {
+            self.index.retire(old_cid);
+        }
+        Ok(attempt.connection)
+    }
+
+    fn start_client_attempt(
+        &mut self,
+        now: Instant,
+        ch: ConnectionHandle,
+        config: &ClientConfig,
+        remote: SocketAddr,
+        server_name: &str,
+        retry_from: Option<PreviousClientAttempt>,
+    ) -> Result<ClientAttempt, ConnectError> {
+        let mut initial_dst_cid = (config.initial_dst_cid_provider)();
+        if let Some(previous) = &retry_from {
+            // A custom provider may return the same CID for both attempts.
+            while initial_dst_cid == previous.initial_dst_cid {
+                initial_dst_cid = ConnectionId::new(&self.rng.random::<[u8; MAX_CID_SIZE]>());
+            }
+        }
+        trace!(initial_dcid = %initial_dst_cid);
+
+        let local_cid = self.new_cid(RouteDatagramTo::Connection(ch));
+        let params = TransportParameters::new(
+            &config.transport,
+            &self.config,
+            self.local_cid_generator.as_ref(),
+            local_cid,
+            None,
+            VersionInformation::for_endpoint(
+                config.version,
+                self.config.client_versions(),
+                Side::Client,
+            ),
+            &mut self.rng,
+        );
+        let tls = config
+            .crypto
+            .clone()
+            .start_session(config.version, server_name, &params)
+            .inspect_err(|_| {
+                // TLS failed before the endpoint registered the attempt.
+                self.index.retire(local_cid);
+            })?;
+
+        let mut rng_seed = [0; 32];
+        self.rng.fill_bytes(&mut rng_seed);
+        let conn = Connection::new(
+            tls,
+            ConnectionArgs {
+                endpoint_config: self.config.clone(),
+                transport_config: config.transport.clone(),
+                init_cid: initial_dst_cid,
+                loc_cid: local_cid,
+                rem_cid: initial_dst_cid,
+                remote,
+                local_ip: None,
+                local_cid_len: self.local_cid_generator.cid_len(),
+                local_cid_lifetime: self.local_cid_generator.cid_lifetime(),
+                now,
+                version: config.version,
+                allow_mtud: self.allow_mtud,
+                rng_seed,
+                side_args: SideArgs::Client {
+                    token_store: config.token_store.clone(),
+                    server_name: server_name.into(),
+                    version_retry_from: retry_from.map(|previous| previous.version),
+                },
             },
         );
-        Ok((ch, conn))
+        Ok(ClientAttempt {
+            initial_dst_cid,
+            local_cid,
+            connection: conn,
+        })
     }
 
     fn send_new_identifiers(
@@ -520,6 +656,7 @@ impl Endpoint {
 
         let incoming_idx = self.incoming_buffers.insert(IncomingBuffer {
             server_config,
+            version: header.version,
             datagrams: Vec::new(),
             total_bytes: 0,
         });
@@ -593,11 +730,8 @@ impl Endpoint {
             version,
             ..
         } = incoming.packet.header;
-        let server_config = server_config.unwrap_or_else(|| {
-            self.incoming_buffers[incoming.incoming_idx]
-                .server_config
-                .clone()
-        });
+        let initial_config = &self.incoming_buffers[incoming.incoming_idx].server_config;
+        let server_config = server_config.unwrap_or_else(|| initial_config.clone());
 
         if server_config
             .transport
@@ -651,6 +785,23 @@ impl Endpoint {
             }));
         };
 
+        let versions = self.config.server_versions(
+            initial_config.crypto.supports_quic_v2() && server_config.crypto.supports_quic_v2(),
+        );
+        if version == QUIC_VERSION_2
+            && !Arc::ptr_eq(&server_config.crypto, &initial_config.crypto)
+            && (!versions.contains(&version)
+                || server_config.crypto.initial_keys(version, dst_cid).is_err())
+        {
+            return Err(Box::new(AcceptError {
+                cause: TransportError::CONNECTION_REFUSED(
+                    "selected server configuration does not support QUIC v2",
+                )
+                .into(),
+                response: Some(self.refuse(incoming, buf)),
+            }));
+        }
+        let version_information = VersionInformation::for_endpoint(version, versions, Side::Server);
         let loc_cid = self.new_cid(RouteDatagramTo::Incoming(incoming.incoming_idx));
         let mut params = TransportParameters::new(
             &server_config.transport,
@@ -658,6 +809,7 @@ impl Endpoint {
             self.local_cid_generator.as_ref(),
             loc_cid,
             Some(&server_config),
+            version_information,
             &mut self.rng,
         );
         params.stateless_reset_token = Some(ResetToken::new(&*self.config.reset_key, loc_cid));
@@ -914,48 +1066,6 @@ impl Endpoint {
         incoming_buffer
     }
 
-    fn add_connection(
-        &mut self,
-        ch: ConnectionHandle,
-        version: u32,
-        init_cid: ConnectionId,
-        loc_cid: ConnectionId,
-        rem_cid: ConnectionId,
-        addresses: FourTuple,
-        now: Instant,
-        tls: Box<dyn crypto::Session>,
-        transport_config: Arc<TransportConfig>,
-        side_args: SideArgs,
-    ) -> Connection {
-        let mut rng_seed = [0; 32];
-        self.rng.fill_bytes(&mut rng_seed);
-        let side = side_args.side();
-        let pref_addr_cid = side_args.pref_addr_cid();
-        let conn = Connection::new(
-            tls,
-            ConnectionArgs {
-                endpoint_config: self.config.clone(),
-                transport_config,
-                init_cid,
-                loc_cid,
-                rem_cid,
-                remote: addresses.remote,
-                local_ip: addresses.local_ip,
-                local_cid_len: self.local_cid_generator.cid_len(),
-                local_cid_lifetime: self.local_cid_generator.cid_lifetime(),
-                now,
-                version,
-                allow_mtud: self.allow_mtud,
-                rng_seed,
-                side_args,
-            },
-        );
-
-        self.register_connection(ch, init_cid, loc_cid, pref_addr_cid, addresses, side);
-
-        conn
-    }
-
     /// Register endpoint-owned metadata and routes for an active connection.
     fn register_connection(
         &mut self,
@@ -985,6 +1095,7 @@ impl Endpoint {
             addresses,
             side,
             reset_token: None,
+            version_retry: None,
         });
         debug_assert_eq!(id, ch.0, "connection handle allocation out of sync");
 
@@ -1126,6 +1237,7 @@ impl fmt::Debug for Endpoint {
 /// Buffered Initial and 0-RTT messages for a pending incoming connection
 struct IncomingBuffer {
     server_config: Arc<ServerConfig>,
+    version: u32,
     datagrams: Vec<DatagramConnectionEvent>,
     total_bytes: u64,
 }
@@ -1265,6 +1377,28 @@ pub(crate) struct ConnectionMeta {
     /// Reset token provided by the peer for the CID we're currently sending to, and the address
     /// being sent to
     reset_token: Option<(SocketAddr, ResetToken)>,
+    /// Client configuration for a single version retry.
+    ///
+    /// The endpoint releases it on retry, CID issuance, or connection removal. Endpoints with
+    /// zero-length CIDs do not issue new IDs, so they release it on retry or removal.
+    version_retry: Option<ClientVersionRetry>,
+}
+
+#[derive(Debug)]
+struct ClientVersionRetry {
+    config: ClientConfig,
+    server_name: String,
+}
+
+struct ClientAttempt {
+    initial_dst_cid: ConnectionId,
+    local_cid: ConnectionId,
+    connection: Connection,
+}
+
+struct PreviousClientAttempt {
+    version: u32,
+    initial_dst_cid: ConnectionId,
 }
 
 /// Internal identifier for a `Connection` currently associated with an endpoint

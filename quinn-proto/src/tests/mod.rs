@@ -37,7 +37,9 @@ use crate::{
 mod util;
 use util::*;
 
+mod rfc9369;
 mod token;
+mod version_negotiation;
 
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 use wasm_bindgen_test::wasm_bindgen_test as test;
@@ -136,17 +138,18 @@ fn version_negotiate_server() {
 
     assert_ne!(buf[0] & 0x80, 0);
     assert_eq!(&buf[1..15], hex!("00000000 04 00000000 04 00000000"));
-    assert!(buf[15..].chunks(4).any(|x| {
-        DEFAULT_SUPPORTED_VERSIONS.contains(&u32::from_be_bytes(x.try_into().unwrap()))
-    }));
+    let (versions, remainder) = buf[15..].as_chunks::<4>();
+    assert!(remainder.is_empty());
+    assert!(versions.contains(&1u32.to_be_bytes()));
+    assert!(versions.contains(&QUIC_VERSION_2.to_be_bytes()));
 }
 
 #[test]
 fn version_negotiate_client() {
     let _guard = subscribe();
     let server_addr = "[::2]:7890".parse().unwrap();
-    // Configure client to use empty CIDs so we can easily hardcode a server version negotiation
-    // packet
+    // Use an empty client source CID and a fixed Initial destination CID so the server's Version
+    // Negotiation response can be hardcoded.
     let cid_generator_factory: fn() -> Box<dyn ConnectionIdGenerator> =
         || Box::new(RandomConnectionIdGenerator::new(0));
     let mut client = Endpoint::new(
@@ -157,11 +160,15 @@ fn version_negotiate_client() {
         None,
         true,
     );
+    let mut config = client_config();
+    config.initial_dst_cid_provider(Arc::new(|| ConnectionId::new(&[0; 8])));
     let (_, mut client_ch) = client
-        .connect(Instant::now(), client_config(), server_addr, "localhost")
+        .connect(Instant::now(), config, server_addr, "localhost")
         .unwrap();
     let now = Instant::now();
     let mut buf = Vec::with_capacity(client.config().get_max_udp_payload_size() as usize);
+    assert!(client_ch.poll_transmit(now, 1, &mut buf).is_some());
+    buf.clear();
     let opt_event = client.handle(
         now,
         server_addr,
@@ -169,7 +176,7 @@ fn version_negotiate_client() {
         None,
         // Version negotiation packet for reserved version, with empty DCID
         hex!(
-            "80 00000000 00 04 00000000
+            "80 00000000 00 08 0000000000000000
              0a1a2a3a"
         )[..]
             .into(),

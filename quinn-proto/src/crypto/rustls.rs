@@ -8,9 +8,10 @@ use ring::aead;
 pub use rustls::Error;
 use rustls::{
     self, CipherSuite, HandshakeKind, NamedGroup, ProtocolVersion,
-    client::danger::ServerCertVerifier,
+    client::{Resumption, danger::ServerCertVerifier},
     pki_types::{CertificateDer, PrivateKeyDer, ServerName},
     quic::{Connection, HeaderProtectionKey, KeyChange, PacketKey, Secrets, Suite, Version},
+    server::{NoServerSessionStorage, ProducesTickets},
 };
 #[cfg(feature = "platform-verifier")]
 use rustls_platform_verifier::BuilderVerifierExt;
@@ -195,6 +196,7 @@ impl crypto::Session for TlsSession {
         pseudo_packet.extend_from_slice(payload);
 
         let (nonce, key) = match self.version {
+            Version::V2 => (RETRY_INTEGRITY_NONCE_V2, RETRY_INTEGRITY_KEY_V2),
             Version::V1 => (RETRY_INTEGRITY_NONCE_V1, RETRY_INTEGRITY_KEY_V1),
             Version::V1Draft => (RETRY_INTEGRITY_NONCE_DRAFT, RETRY_INTEGRITY_KEY_DRAFT),
             _ => unreachable!(),
@@ -232,6 +234,14 @@ const RETRY_INTEGRITY_KEY_V1: [u8; 16] = [
 ];
 const RETRY_INTEGRITY_NONCE_V1: [u8; 12] = [
     0x46, 0x15, 0x99, 0xd3, 0x5d, 0x63, 0x2b, 0xf2, 0x23, 0x98, 0x25, 0xbb,
+];
+
+// RFC 9369 section 3.3.3.
+const RETRY_INTEGRITY_KEY_V2: [u8; 16] = [
+    0x8f, 0xb4, 0xb0, 0x1b, 0x56, 0xac, 0x48, 0xe2, 0x60, 0xfb, 0xcb, 0xce, 0xad, 0x7c, 0xcc, 0x92,
+];
+const RETRY_INTEGRITY_NONCE_V2: [u8; 12] = [
+    0xd8, 0x69, 0x69, 0xbc, 0x2d, 0x7c, 0x6d, 0x99, 0x90, 0xef, 0xb0, 0x4a,
 ];
 
 impl HeaderKey for Box<dyn HeaderProtectionKey> {
@@ -285,22 +295,18 @@ pub struct HandshakeData {
 
 /// A QUIC-compatible TLS client configuration
 ///
-/// Quinn implicitly constructs a `QuicClientConfig` with reasonable defaults within
-/// [`ClientConfig::with_root_certificates()`][root_certs] and [`ClientConfig::try_with_platform_verifier()`][platform].
+/// Quinn constructs a `QuicClientConfig` in [`ClientConfig::with_root_certificates()`][root_certs]
+/// and in `ClientConfig::try_with_platform_verifier()` with the `platform-verifier` feature.
 /// Alternatively, `QuicClientConfig`'s [`TryFrom`] implementation can be used to wrap around a
-/// custom [`rustls::ClientConfig`], in which case care should be taken around certain points:
+/// custom [`rustls::ClientConfig`] with TLS 1.3 enabled.
 ///
-/// - If `enable_early_data` is not set to true, then sending 0-RTT data will not be possible on
-///   outgoing connections.
-/// - The [`rustls::ClientConfig`] must have TLS 1.3 support enabled for conversion to succeed.
+/// On QUIC v1, sending 0-RTT data requires enabling `enable_early_data` and having a cached TLS
+/// session for the server. The `resumption` field controls the session cache, which defaults to an
+/// in-memory cache for up to 256 server names.
 ///
-/// The object in the `resumption` field of the inner [`rustls::ClientConfig`] determines whether
-/// calling `into_0rtt` on outgoing connections returns `Ok` or `Err`. It typically allows
-/// `into_0rtt` to proceed if it recognizes the server name, and defaults to an in-memory cache of
-/// 256 server names.
+/// The rustls adapter uses a full TLS handshake for QUIC v2, with resumption and 0-RTT disabled.
 ///
 /// [root_certs]: crate::config::ClientConfig::with_root_certificates()
-/// [platform]: crate::config::ClientConfig::try_with_platform_verifier()
 pub struct QuicClientConfig {
     pub(crate) inner: Arc<rustls::ClientConfig>,
     initial: Suite,
@@ -364,6 +370,17 @@ impl QuicClientConfig {
         config.enable_early_data = true;
         config
     }
+
+    fn config_for_version(&self, version: Version) -> Arc<rustls::ClientConfig> {
+        if !matches!(version, Version::V2) {
+            return self.inner.clone();
+        }
+
+        let mut config = self.inner.as_ref().clone();
+        config.resumption = Resumption::disabled();
+        config.enable_early_data = false;
+        Arc::new(config)
+    }
 }
 
 impl crypto::ClientConfig for QuicClientConfig {
@@ -380,7 +397,7 @@ impl crypto::ClientConfig for QuicClientConfig {
             next_secrets: None,
             inner: Connection::Client(
                 rustls::quic::ClientConnection::new(
-                    self.inner.clone(),
+                    self.config_for_version(version),
                     version,
                     ServerName::try_from(server_name)
                         .map_err(|_| ConnectError::InvalidServerName(server_name.into()))?
@@ -442,12 +459,14 @@ impl std::error::Error for NoInitialCipherSuite {}
 ///
 /// Quinn implicitly constructs a `QuicServerConfig` with reasonable defaults within
 /// [`ServerConfig::with_single_cert()`][single]. Alternatively, `QuicServerConfig`'s [`TryFrom`]
-/// implementation or `with_initial` method can be used to wrap around a custom
-/// [`rustls::ServerConfig`], in which case care should be taken around certain points:
+/// implementation or [`Self::with_initial`] can wrap a custom [`rustls::ServerConfig`] with
+/// TLS 1.3 enabled.
 ///
-/// - If `max_early_data_size` is not set to `u32::MAX`, the server will not be able to accept
-///   incoming 0-RTT data. QUIC prohibits `max_early_data_size` values other than 0 or `u32::MAX`.
-/// - The `rustls::ServerConfig` must have TLS 1.3 support enabled for conversion to succeed.
+/// On QUIC v1, accepting 0-RTT data requires setting `max_early_data_size` to `u32::MAX`.
+/// QUIC allows 0 or `u32::MAX` for this field.
+///
+/// The rustls adapter uses a full TLS handshake for QUIC v2, with resumption, 0-RTT, and TLS
+/// session ticket issuance disabled.
 ///
 /// [single]: crate::config::ServerConfig::with_single_cert()
 pub struct QuicServerConfig {
@@ -469,7 +488,7 @@ impl QuicServerConfig {
         })
     }
 
-    /// Initialize a QUIC-compatible TLS client configuration with a separate initial cipher suite
+    /// Initialize a QUIC-compatible TLS server configuration with a separate initial cipher suite
     ///
     /// This is useful if you want to avoid the initial cipher suite for traffic encryption.
     pub fn with_initial(
@@ -500,6 +519,20 @@ impl QuicServerConfig {
         inner.max_early_data_size = u32::MAX;
         Ok(inner)
     }
+
+    fn config_for_version(&self, version: Version) -> Arc<rustls::ServerConfig> {
+        if !matches!(version, Version::V2) {
+            return self.inner.clone();
+        }
+
+        // rustls tickets are not bound to a QUIC version. Disable both resumption paths.
+        let mut config = self.inner.as_ref().clone();
+        config.session_storage = Arc::new(NoServerSessionStorage {});
+        config.ticketer = Arc::new(DisabledTicketer);
+        config.send_tls13_tickets = 0;
+        config.max_early_data_size = 0;
+        Arc::new(config)
+    }
 }
 
 impl TryFrom<rustls::ServerConfig> for QuicServerConfig {
@@ -523,6 +556,10 @@ impl TryFrom<Arc<rustls::ServerConfig>> for QuicServerConfig {
 }
 
 impl crypto::ServerConfig for QuicServerConfig {
+    fn supports_quic_v2(&self) -> bool {
+        true
+    }
+
     fn start_session(
         self: Arc<Self>,
         version: u32,
@@ -535,8 +572,12 @@ impl crypto::ServerConfig for QuicServerConfig {
             got_handshake_data: false,
             next_secrets: None,
             inner: Connection::Server(
-                rustls::quic::ServerConnection::new(self.inner.clone(), version, to_vec(params))
-                    .unwrap(),
+                rustls::quic::ServerConnection::new(
+                    self.config_for_version(version),
+                    version,
+                    to_vec(params),
+                )
+                .unwrap(),
             ),
             suite: self.initial,
         })
@@ -555,6 +596,7 @@ impl crypto::ServerConfig for QuicServerConfig {
         // Safe: `start_session()` is never called if `initial_keys()` rejected `version`
         let version = interpret_version(version).unwrap();
         let (nonce, key) = match version {
+            Version::V2 => (RETRY_INTEGRITY_NONCE_V2, RETRY_INTEGRITY_KEY_V2),
             Version::V1 => (RETRY_INTEGRITY_NONCE_V1, RETRY_INTEGRITY_KEY_V1),
             Version::V1Draft => (RETRY_INTEGRITY_NONCE_DRAFT, RETRY_INTEGRITY_KEY_DRAFT),
             _ => unreachable!(),
@@ -574,6 +616,27 @@ impl crypto::ServerConfig for QuicServerConfig {
         let mut result = [0; 16];
         result.copy_from_slice(tag.as_ref());
         result
+    }
+}
+
+#[derive(Debug)]
+struct DisabledTicketer;
+
+impl ProducesTickets for DisabledTicketer {
+    fn enabled(&self) -> bool {
+        false
+    }
+
+    fn lifetime(&self) -> u32 {
+        0
+    }
+
+    fn encrypt(&self, _: &[u8]) -> Option<Vec<u8>> {
+        None
+    }
+
+    fn decrypt(&self, _: &[u8]) -> Option<Vec<u8>> {
+        None
     }
 }
 
@@ -660,8 +723,12 @@ impl crypto::PacketKey for Box<dyn PacketKey> {
 
 fn interpret_version(version: u32) -> Result<Version, UnsupportedVersion> {
     match version {
+        crate::QUIC_VERSION_2 => Ok(Version::V2),
         0xff00_001d..=0xff00_0020 => Ok(Version::V1Draft),
         0x0000_0001 | 0xff00_0021..=0xff00_0022 => Ok(Version::V1),
         _ => Err(UnsupportedVersion),
     }
 }
+
+#[cfg(test)]
+mod tests;

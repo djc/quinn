@@ -1232,6 +1232,11 @@ impl State {
     }
 
     fn drive_transmit(&mut self, cx: &mut Context<'_>) -> io::Result<bool> {
+        if self.inner.version_retry_pending() {
+            // A transmit that blocked belongs to the old handshake and may include 0-RTT.
+            self.buffered_transmit = None;
+            return Ok(false);
+        }
         let sender = self.sender.as_mut().unwrap();
 
         let now = self.runtime.now();

@@ -157,7 +157,14 @@ pub mod fuzzing {
     }
 }
 
-/// The QUIC protocol version implemented.
+/// QUIC version 2 as assigned by [RFC 9369].
+///
+/// [RFC 9369]: https://www.rfc-editor.org/rfc/rfc9369.html#section-3.1
+pub const QUIC_VERSION_2: u32 = 0x6b33_43cf;
+
+/// The QUIC protocol versions enabled by default for outgoing connections.
+///
+/// Servers with a v2-capable crypto configuration also accept QUIC v2 by default.
 pub const DEFAULT_SUPPORTED_VERSIONS: &[u32] = &[
     0x00000001,
     0xff00_001d,
@@ -167,6 +174,13 @@ pub const DEFAULT_SUPPORTED_VERSIONS: &[u32] = &[
     0xff00_0021,
     0xff00_0022,
 ];
+
+const DEFAULT_SERVER_VERSIONS: &[u32] = &{
+    let mut versions = [QUIC_VERSION_2; DEFAULT_SUPPORTED_VERSIONS.len() + 1];
+    let (client_defaults, _) = versions.split_at_mut(DEFAULT_SUPPORTED_VERSIONS.len());
+    client_defaults.copy_from_slice(DEFAULT_SUPPORTED_VERSIONS);
+    versions
+};
 
 /// Whether an endpoint was the initiator of a connection
 #[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
