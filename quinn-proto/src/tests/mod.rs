@@ -37,6 +37,8 @@ use crate::{
 mod util;
 use util::*;
 
+mod reset_at;
+mod reset_at_edges;
 mod token;
 
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
@@ -658,6 +660,24 @@ fn finish_stream_simple() {
     let _ = chunks.finalize();
 }
 
+/// A write of no data announces the stream to the peer
+#[test]
+fn empty_write_opens_stream() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (client_ch, server_ch) = pair.connect();
+
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    assert_eq!(pair.client_send(client_ch, s).write(&[]), Ok(0));
+    pair.drive();
+
+    assert_matches!(
+        pair.server_conn_mut(server_ch).poll(),
+        Some(Event::Stream(StreamEvent::Opened { dir: Dir::Uni }))
+    );
+    assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni), Some(stream) if stream == s);
+}
+
 #[test]
 fn empty_write_not_observed() {
     let _guard = subscribe();
@@ -694,9 +714,139 @@ fn reset_stream() {
     assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni), Some(stream) if stream == s);
     let mut recv = pair.server_recv(server_ch, s);
     let mut chunks = recv.read(false).unwrap();
-    assert_matches!(chunks.next(usize::MAX), Err(ReadError::Reset(ERROR)));
+    assert_eq!(
+        chunks.next(usize::MAX),
+        Err(ReadError::Reset {
+            error_code: ERROR,
+            final_size: MSG.len() as u64,
+        })
+    );
     let _ = chunks.finalize();
     assert_matches!(pair.client_conn_mut(client_ch).poll(), None);
+}
+
+#[test]
+fn reset_stream_at() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (client_ch, server_ch) = pair.connect();
+    assert!(
+        pair.client_conn_mut(client_ch)
+            .peer_supports_reset_stream_at()
+    );
+    assert!(
+        pair.server_conn_mut(server_ch)
+            .peer_supports_reset_stream_at()
+    );
+
+    const MSG: &[u8] = b"header and body";
+    const RELIABLE_SIZE: usize = 6;
+    const ERROR: VarInt = VarInt(42);
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    pair.client_send(client_ch, s).write(MSG).unwrap();
+    pair.client_send(client_ch, s)
+        .reset_at(ERROR, RELIABLE_SIZE as u64)
+        .unwrap();
+    pair.drive();
+
+    assert_matches!(
+        pair.server_conn_mut(server_ch).poll(),
+        Some(Event::Stream(StreamEvent::Opened { dir: Dir::Uni }))
+    );
+    assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni), Some(stream) if stream == s);
+    let mut recv = pair.server_recv(server_ch, s);
+    let mut chunks = recv.read(true).unwrap();
+    assert_matches!(
+        chunks.next(usize::MAX),
+        Ok(Some(chunk)) if chunk.bytes == MSG[..RELIABLE_SIZE]
+    );
+    assert_eq!(
+        chunks.next(usize::MAX),
+        Err(ReadError::Reset {
+            error_code: ERROR,
+            final_size: MSG.len() as u64,
+        })
+    );
+    let _ = chunks.finalize();
+    pair.drive();
+
+    let stats = pair.client_conn_mut(client_ch).stats();
+    assert_eq!(stats.frame_tx.reset_stream_at, 1);
+    assert_eq!(stats.frame_tx.reset_stream, 0);
+    assert_eq!(
+        pair.server_conn_mut(server_ch)
+            .stats()
+            .frame_rx
+            .reset_stream_at,
+        1
+    );
+    assert_matches!(pair.client_conn_mut(client_ch).poll(), None);
+}
+
+/// Reliable data of a reset stream counts against the receive window until it is read
+///
+/// Otherwise a peer could make a receiver buffer up to `stream_receive_window` on every stream it
+/// may open, rather than `receive_window` in all.
+#[test]
+fn reset_stream_at_unread_data_stays_in_receive_window() {
+    let _guard = subscribe();
+    const WINDOW: usize = 1000;
+    const SIZE: usize = 600;
+    const ERROR: VarInt = VarInt(42);
+    let mut pair = Pair::new(
+        Default::default(),
+        ServerConfig {
+            transport: Arc::new(TransportConfig {
+                receive_window: VarInt::from_u32(WINDOW as u32),
+                ..TransportConfig::default()
+            }),
+            ..server_config()
+        },
+    );
+    let (client_ch, server_ch) = pair.connect();
+    let msg = [0xAB; SIZE];
+
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    assert_eq!(pair.client_send(client_ch, s).write(&msg), Ok(SIZE));
+    pair.client_send(client_ch, s)
+        .reset_at(ERROR, SIZE as u64)
+        .unwrap();
+    pair.drive();
+
+    // The server hasn't read the reliable data, so the window has room for the rest only
+    let s2 = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    assert_eq!(
+        pair.client_send(client_ch, s2).write(&msg),
+        Ok(WINDOW - SIZE)
+    );
+
+    assert_matches!(
+        pair.server_conn_mut(server_ch).poll(),
+        Some(Event::Stream(StreamEvent::Opened { dir: Dir::Uni }))
+    );
+    assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni), Some(stream) if stream == s);
+    let mut recv = pair.server_recv(server_ch, s);
+    let mut chunks = recv.read(true).unwrap();
+    let mut read = 0;
+    let result = loop {
+        match chunks.next(usize::MAX) {
+            Ok(Some(chunk)) => read += chunk.bytes.len(),
+            result => break result,
+        }
+    };
+    assert_eq!(read, SIZE);
+    assert_eq!(
+        result,
+        Err(ReadError::Reset {
+            error_code: ERROR,
+            final_size: SIZE as u64
+        })
+    );
+    let _ = chunks.finalize();
+    pair.drive();
+
+    // Reading the reliable data returned its credit
+    assert_eq!(pair.client_send(client_ch, s2).write(&msg), Ok(SIZE));
 }
 
 #[test]
@@ -2408,7 +2558,10 @@ fn test_flow_control(config: TransportConfig, window_size: usize) {
     let mut chunks = recv.read(true).unwrap();
     assert_eq!(
         chunks.next(usize::MAX).err(),
-        Some(ReadError::Reset(VarInt(42)))
+        Some(ReadError::Reset {
+            error_code: VarInt(42),
+            final_size: window_size as u64,
+        })
     );
     let _ = chunks.finalize();
 

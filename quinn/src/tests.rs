@@ -1510,6 +1510,310 @@ async fn remote_address_monitoring() {
 }
 
 #[tokio::test]
+async fn reset_at_delivers_reliable_data() {
+    let _guard = subscribe();
+    let endpoint = endpoint();
+
+    let (client, server) = tokio::join!(
+        endpoint
+            .connect(endpoint.local_addr().unwrap(), "localhost")
+            .unwrap(),
+        async { endpoint.accept().await.unwrap().await }
+    );
+    let client = client.unwrap();
+    let server = server.unwrap();
+    assert!(client.peer_supports_reset_stream_at());
+
+    const MSG: &[u8] = b"header and body";
+    const RELIABLE_SIZE: usize = 6;
+    const ERROR: crate::VarInt = crate::VarInt::from_u32(7);
+    let mut send = client.open_uni().await.unwrap();
+    send.write_all(MSG).await.unwrap();
+    send.reset_at(ERROR, RELIABLE_SIZE as u64).unwrap();
+
+    let mut recv = timeout(Duration::from_secs(5), server.accept_uni())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut header = [0; RELIABLE_SIZE];
+    timeout(Duration::from_secs(5), recv.read_exact(&mut header))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(header, MSG[..RELIABLE_SIZE]);
+    // Data past the reliable size may still arrive if it was sent before the reset
+    let mut rest = Vec::new();
+    let result = loop {
+        let mut buf = [0; 16];
+        match timeout(Duration::from_secs(5), recv.read(&mut buf))
+            .await
+            .unwrap()
+        {
+            Ok(Some(n)) => rest.extend_from_slice(&buf[..n]),
+            result => break result,
+        }
+    };
+    assert!(MSG[RELIABLE_SIZE..].starts_with(&rest));
+    assert_eq!(
+        result,
+        Err(crate::ReadError::Reset {
+            error_code: ERROR,
+            final_size: MSG.len() as u64,
+        })
+    );
+}
+
+/// What `stopped()` reports once a reliable reset has run its course
+///
+/// As after `reset()`, the acknowledgement frees the stream without waking anyone, and a later
+/// call finds no stream. Neither says that the peer received the data: callers must not wait for
+/// `stopped()` after resetting a stream, nor take its `None` for delivery.
+#[tokio::test]
+async fn stopped_after_reset_at() {
+    let _guard = subscribe();
+    let endpoint = endpoint();
+
+    let (client, server) = tokio::join!(
+        endpoint
+            .connect(endpoint.local_addr().unwrap(), "localhost")
+            .unwrap(),
+        async { endpoint.accept().await.unwrap().await }
+    );
+    let client = client.unwrap();
+    let server = server.unwrap();
+
+    const MSG: &[u8] = b"header and body";
+    const RELIABLE_SIZE: usize = 6;
+    const ERROR: crate::VarInt = crate::VarInt::from_u32(7);
+    let mut send = client.open_uni().await.unwrap();
+    send.write_all(MSG).await.unwrap();
+    send.reset_at(ERROR, RELIABLE_SIZE as u64).unwrap();
+    // Someone starts waiting while the reset is on its way
+    let mut early = Box::pin(send.stopped());
+    assert!(
+        early
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
+    );
+
+    // The peer reads the reliable data and then the reset
+    let mut recv = timeout(Duration::from_secs(5), server.accept_uni())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut header = [0; RELIABLE_SIZE];
+    timeout(Duration::from_secs(5), recv.read_exact(&mut header))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(header, MSG[..RELIABLE_SIZE]);
+
+    // Once the reset and the reliable data are acknowledged, the stream is gone
+    let late = timeout(Duration::from_secs(5), async {
+        loop {
+            let mut stopped = Box::pin(send.stopped());
+            let poll = stopped
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()));
+            if let Poll::Ready(result) = poll {
+                break result;
+            }
+            drop(stopped);
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(late, Ok(None));
+    // The earlier waiter was not notified of that
+    assert!(
+        early
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
+    );
+}
+
+/// Closing the connection in the middle of a reliable reset leaves nobody waiting
+#[tokio::test]
+async fn close_during_reset_at() {
+    let _guard = subscribe();
+    let endpoint = endpoint();
+
+    let (client, server) = tokio::join!(
+        endpoint
+            .connect(endpoint.local_addr().unwrap(), "localhost")
+            .unwrap(),
+        async { endpoint.accept().await.unwrap().await }
+    );
+    let client = client.unwrap();
+    let server = server.unwrap();
+
+    const MSG: &[u8] = b"header and body";
+    const ERROR: crate::VarInt = crate::VarInt::from_u32(7);
+    const CLOSE: crate::VarInt = crate::VarInt::from_u32(8);
+    let mut send = client.open_uni().await.unwrap();
+    send.write_all(MSG).await.unwrap();
+    send.reset_at(ERROR, 6).unwrap();
+    let stopped = send.stopped();
+    client.close(CLOSE, b"bye");
+
+    let stopped = timeout(Duration::from_secs(5), stopped).await.unwrap();
+    assert_eq!(
+        stopped,
+        Err(crate::StoppedError::ConnectionLost(
+            crate::ConnectionError::LocallyClosed
+        ))
+    );
+    let reason = timeout(Duration::from_secs(5), server.closed())
+        .await
+        .unwrap();
+    assert!(
+        matches!(reason, crate::ConnectionError::ApplicationClosed(ref close) if close.error_code == CLOSE),
+        "{reason:?}"
+    );
+    // If the stream got through before the close, reading it ends with an error
+    if let Ok(mut recv) = timeout(Duration::from_secs(5), server.accept_uni())
+        .await
+        .unwrap()
+    {
+        let result = loop {
+            let mut buf = [0; 16];
+            match timeout(Duration::from_secs(5), recv.read(&mut buf))
+                .await
+                .unwrap()
+            {
+                Ok(Some(_)) => {}
+                result => break result,
+            }
+        };
+        assert!(
+            matches!(
+                result,
+                Err(crate::ReadError::Reset { .. } | crate::ReadError::ConnectionLost(_))
+            ),
+            "{result:?}"
+        );
+    }
+}
+
+/// Pins what `stopped` reports after `reset_at`, which applications should not wait on
+///
+/// The end of a reliable reset, like that of a plain one, wakes no `stopped` future: one polled
+/// before keeps waiting until the connection is lost, and only a later call sees the stream gone.
+#[tokio::test]
+async fn stopped_future_after_reset_at() {
+    let _guard = subscribe();
+    let endpoint = endpoint();
+    let (client, server) = tokio::join!(
+        endpoint
+            .connect(endpoint.local_addr().unwrap(), "localhost")
+            .unwrap(),
+        async { endpoint.accept().await.unwrap().await }
+    );
+    let client = client.unwrap();
+    let server = server.unwrap();
+
+    const MSG: &[u8] = b"header and body";
+    const RELIABLE_SIZE: usize = 6;
+    const ERROR: crate::VarInt = crate::VarInt::from_u32(7);
+    let mut send = client.open_uni().await.unwrap();
+    send.write_all(MSG).await.unwrap();
+    send.reset_at(ERROR, RELIABLE_SIZE as u64).unwrap();
+    let early = tokio::spawn(send.stopped());
+
+    let mut recv = timeout(Duration::from_secs(5), server.accept_uni())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut header = [0; RELIABLE_SIZE];
+    timeout(Duration::from_secs(5), recv.read_exact(&mut header))
+        .await
+        .unwrap()
+        .unwrap();
+    let result = loop {
+        let mut buf = [0; 16];
+        match timeout(Duration::from_secs(5), recv.read(&mut buf))
+            .await
+            .unwrap()
+        {
+            Ok(Some(_)) => {}
+            result => break result,
+        }
+    };
+    assert_eq!(
+        result,
+        Err(crate::ReadError::Reset {
+            error_code: ERROR,
+            final_size: MSG.len() as u64,
+        })
+    );
+
+    // The acknowledgements that end the reset take a moment to arrive. A call made before they
+    // do would wait just as `early` does, so ask anew until the stream is gone.
+    let late = timeout(Duration::from_secs(5), async {
+        loop {
+            sleep(Duration::from_millis(50)).await;
+            if let Ok(late) = timeout(Duration::from_millis(50), send.stopped()).await {
+                break late;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(late, Ok(None));
+    assert!(!early.is_finished());
+
+    client.close(0u32.into(), b"done");
+    let early = timeout(Duration::from_secs(5), early)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(early, Ok(None));
+}
+
+/// Closing the connection in the middle of a reliable reset ends it with the connection error
+#[tokio::test]
+async fn connection_close_during_reset_at() {
+    let _guard = subscribe();
+    let endpoint = endpoint();
+    let (client, server) = tokio::join!(
+        endpoint
+            .connect(endpoint.local_addr().unwrap(), "localhost")
+            .unwrap(),
+        async { endpoint.accept().await.unwrap().await }
+    );
+    let client = client.unwrap();
+    let server = server.unwrap();
+
+    const ERROR: crate::VarInt = crate::VarInt::from_u32(7);
+    let mut send = client.open_uni().await.unwrap();
+    send.write_all(b"header and body").await.unwrap();
+    send.reset_at(ERROR, 6).unwrap();
+    let stopped = send.stopped();
+    client.close(3u32.into(), b"bye");
+
+    let stopped = timeout(Duration::from_secs(5), stopped).await.unwrap();
+    assert!(
+        matches!(
+            stopped,
+            Err(crate::StoppedError::ConnectionLost(
+                crate::ConnectionError::LocallyClosed
+            ))
+        ),
+        "{stopped:?}"
+    );
+    let closed = timeout(Duration::from_secs(5), server.closed())
+        .await
+        .unwrap();
+    assert!(
+        matches!(closed, crate::ConnectionError::ApplicationClosed(ref close) if close.error_code == 3u32.into()),
+        "{closed:?}"
+    );
+}
+
+#[tokio::test]
 async fn stream_id_flow_control() {
     let _guard = subscribe();
     let mut cfg = TransportConfig::default();
