@@ -44,7 +44,9 @@ use tracing::{error_span, info};
 use tracing_subscriber::EnvFilter;
 use udp::RecvMeta;
 
-use super::{ClientConfig, Endpoint, EndpointConfig, RecvStream, SendStream, TransportConfig};
+use super::{
+    ClientConfig, Endpoint, EndpointConfig, Incoming, RecvStream, SendStream, TransportConfig,
+};
 
 #[test]
 fn handshake_timeout() {
@@ -298,10 +300,8 @@ impl EndpointFactory {
     }
 
     fn endpoint_with_config(&self, transport_config: TransportConfig) -> Endpoint {
-        let key = PrivateKeyDer::Pkcs8(self.cert.signing_key.serialize_der().into());
         let transport_config = Arc::new(transport_config);
-        let mut server_config =
-            crate::ServerConfig::with_single_cert(vec![self.cert.cert.der().clone()], key).unwrap();
+        let mut server_config = self.server_config();
         server_config.transport_config(transport_config.clone());
 
         let mut roots = RootCertStore::empty();
@@ -318,6 +318,11 @@ impl EndpointFactory {
         endpoint.set_default_client_config(client_config);
 
         endpoint
+    }
+
+    fn server_config(&self) -> crate::ServerConfig {
+        let key = PrivateKeyDer::Pkcs8(self.cert.signing_key.serialize_der().into());
+        crate::ServerConfig::with_single_cert(vec![self.cert.cert.der().clone()], key).unwrap()
     }
 }
 
@@ -381,6 +386,10 @@ impl ProtoServerConfig for BlockingServerConfig {
         self.inner.initial_keys(version, dst_cid)
     }
 
+    fn supports_version(&self, version: u32) -> bool {
+        self.inner.supports_version(version)
+    }
+
     fn retry_tag(&self, version: u32, orig_dst_cid: ConnectionId, packet: &[u8]) -> [u8; 16] {
         self.inner.retry_tag(version, orig_dst_cid, packet)
     }
@@ -391,6 +400,174 @@ impl ProtoServerConfig for BlockingServerConfig {
         params: &TransportParameters,
     ) -> Box<dyn Session> {
         self.blocker.block();
+        self.inner.clone().start_session(version, params)
+    }
+}
+
+/// Crypto provider checking that Initial keys are derived without holding the endpoint lock
+struct LockProbingServerConfig {
+    inner: Arc<dyn ProtoServerConfig>,
+    probe: Arc<LockProbe>,
+}
+
+/// The driver holds the endpoint lock while it receives, which mustn't keep a connection attempt
+/// it has passed on from being taken
+#[tokio::test]
+async fn accept_without_endpoint_lock() {
+    let _guard = subscribe();
+    let factory = EndpointFactory::new();
+    let server = factory.endpoint();
+    let client = factory.endpoint();
+
+    let connecting = client
+        .connect(server.local_addr().unwrap(), "localhost")
+        .unwrap();
+    wait_for_incoming(&server).await;
+    let incoming = while_endpoint_locked(&server, {
+        let server = server.clone();
+        move || block_on(server.accept())
+    })
+    .expect("endpoint is open");
+
+    let (accepted, connected) = join!(incoming, connecting);
+    let _server_connection = accepted.unwrap();
+    let _client_connection = connected.unwrap();
+}
+
+/// Nor must it keep a connection attempt from being answered, unless it's accepted
+#[tokio::test]
+async fn incoming_answered_without_endpoint_lock() {
+    let _guard = subscribe();
+    let factory = EndpointFactory::new();
+    let server = factory.endpoint();
+    let client = factory.endpoint();
+    let addr = server.local_addr().unwrap();
+    // Take the attempt that the driver has passed on, and answer it, all under the lock
+    let answer = |answer: fn(Incoming)| {
+        let server = server.clone();
+        while_endpoint_locked(&server.clone(), move || {
+            answer(block_on(server.accept()).expect("endpoint is open"));
+        })
+    };
+
+    let connecting = client.connect(addr, "localhost").unwrap();
+    wait_for_incoming(&server).await;
+    answer(|incoming| {
+        assert!(!incoming.remote_address_validated());
+        incoming.retry().unwrap();
+    });
+    let incoming = timeout(Duration::from_secs(5), server.accept())
+        .await
+        .expect("Retry must reach the client")
+        .unwrap();
+    assert!(incoming.remote_address_validated());
+    let (accepted, connected) = join!(incoming, connecting);
+    let _server_connection = accepted.unwrap();
+    let _client_connection = connected.unwrap();
+
+    for refuse in [Incoming::refuse, |incoming| drop(incoming)] {
+        let connecting = client.connect(addr, "localhost").unwrap();
+        wait_for_incoming(&server).await;
+        answer(refuse);
+        let error = timeout(Duration::from_secs(5), connecting)
+            .await
+            .expect("refusal must reach the client")
+            .expect_err("attempt must be refused");
+        assert!(matches!(error, crate::ConnectionError::ConnectionClosed(_)));
+    }
+
+    let _connecting = client.connect(addr, "localhost").unwrap();
+    wait_for_incoming(&server).await;
+    answer(Incoming::ignore);
+
+    // The driver is told of each answer, which is when the endpoint forgets the attempt
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let stats = server.stats();
+            if (stats.refused_handshakes, stats.ignored_handshakes) == (2, 1) {
+                break;
+            }
+            sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("driver must learn of the answers");
+}
+
+/// Wait for the driver of `endpoint` to pass on a connection attempt
+async fn wait_for_incoming(endpoint: &Endpoint) {
+    timeout(Duration::from_secs(5), async {
+        while endpoint.inner.pending_incoming() == 0 {
+            sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("connection attempt must arrive");
+}
+
+/// Run `work` on another thread while this one holds the lock of `endpoint`
+fn while_endpoint_locked<T: Send + 'static>(
+    endpoint: &Endpoint,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    let _lock = endpoint.inner.state.lock().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(work()));
+    rx.recv_timeout(Duration::from_secs(5))
+        .expect("work must not wait for the endpoint lock")
+}
+
+/// Run a future that needs no runtime to completion
+fn block_on<T>(future: impl Future<Output = T>) -> T {
+    Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(future)
+}
+
+/// Checks that work is done without holding the lock of an endpoint
+#[derive(Default)]
+struct LockProbe {
+    /// Endpoint whose lock is checked, once it exists
+    endpoint: Mutex<Option<Endpoint>>,
+    checks: AtomicUsize,
+}
+
+impl LockProbe {
+    fn check(&self, work: &str) {
+        if let Some(endpoint) = &*self.endpoint.lock().unwrap() {
+            assert!(
+                endpoint.inner.state.try_lock().is_ok(),
+                "{work} while holding the endpoint lock"
+            );
+            self.checks.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+impl ProtoServerConfig for LockProbingServerConfig {
+    fn initial_keys(
+        &self,
+        version: u32,
+        dst_cid: ConnectionId,
+    ) -> Result<Keys, UnsupportedVersion> {
+        self.probe.check("Initial keys derived");
+        self.inner.initial_keys(version, dst_cid)
+    }
+
+    fn supports_version(&self, version: u32) -> bool {
+        self.inner.supports_version(version)
+    }
+
+    fn retry_tag(&self, version: u32, orig_dst_cid: ConnectionId, packet: &[u8]) -> [u8; 16] {
+        self.inner.retry_tag(version, orig_dst_cid, packet)
+    }
+
+    fn start_session(
+        self: Arc<Self>,
+        version: u32,
+        params: &TransportParameters,
+    ) -> Box<dyn Session> {
         self.inner.clone().start_session(version, params)
     }
 }
@@ -1160,6 +1337,43 @@ async fn retry_after_rebind() {
     })
     .await
     .expect("retried handshake must complete using the rebound socket");
+}
+
+#[tokio::test]
+async fn accept_derives_initial_keys_outside_endpoint_lock() {
+    let _guard = subscribe();
+    let factory = EndpointFactory::new();
+    let mut server_config = factory.server_config();
+    let probe = Arc::new(LockProbe::default());
+    server_config.crypto = Arc::new(LockProbingServerConfig {
+        inner: server_config.crypto.clone(),
+        probe: probe.clone(),
+    });
+    let server = Endpoint::new(
+        factory.endpoint_config.clone(),
+        Some(server_config),
+        UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap(),
+        Arc::new(TokioRuntime),
+    )
+    .unwrap();
+    *probe.endpoint.lock().unwrap() = Some(server.clone());
+    let client = factory.endpoint();
+
+    timeout(Duration::from_secs(5), async {
+        let connecting = client
+            .connect(server.local_addr().unwrap(), "localhost")
+            .unwrap();
+        let incoming = server.accept().await.unwrap();
+        let (accepted, connected) = join!(incoming, connecting);
+        let _server_connection = accepted.unwrap();
+        let _client_connection = connected.unwrap();
+    })
+    .await
+    .expect("handshake must complete");
+
+    assert_eq!(probe.checks.load(Ordering::Relaxed), 1);
+    // The provider is owned by the endpoint it refers to
+    probe.endpoint.lock().unwrap().take();
 }
 
 #[tokio::test]

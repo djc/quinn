@@ -24,7 +24,7 @@ use crate::{
     coding::BufMutExt,
     config::{ClientConfig, EndpointConfig, ServerConfig},
     connection::{Connection, ConnectionArgs, ConnectionError, SideArgs},
-    crypto::{self, Keys, UnsupportedVersion},
+    crypto::{self, Keys},
     frame,
     packet::{
         FixedLengthConnectionIdParser, Header, InitialHeader, InitialPacket, PacketDecodeError,
@@ -460,83 +460,64 @@ impl Endpoint {
             return None;
         }
 
-        let crypto = match server_config.crypto.initial_keys(header.version, dst_cid) {
-            Ok(keys) => keys,
-            Err(UnsupportedVersion) => {
-                // This probably indicates that the user set supported_versions incorrectly in
-                // `EndpointConfig`.
-                debug!(
-                    "ignoring initial packet version {:#x} unsupported by cryptographic layer",
-                    header.version
-                );
-                return None;
-            }
-        };
-
-        if let Err(reason) = self.early_validate_first_packet(header) {
-            return Some(DatagramEvent::Response(self.initial_close(
-                header.version,
-                addresses,
-                &crypto,
-                header.src_cid,
-                reason,
-                buf,
-            )));
+        if !server_config.crypto.supports_version(header.version) {
+            // This probably indicates that the user set supported_versions incorrectly in
+            // `EndpointConfig`.
+            debug!(
+                "ignoring initial packet version {:#x} unsupported by cryptographic layer",
+                header.version
+            );
+            return None;
         }
+        let server_config = server_config.clone();
 
-        let packet = match event.first_decode.finish(Some(&*crypto.header.remote)) {
-            Ok(packet) => packet,
-            Err(e) => {
-                trace!("unable to decode initial packet: {}", e);
-                return None;
-            }
-        };
-
-        if !packet.reserved_bits_valid() {
-            debug!("dropping connection attempt with invalid reserved bits");
+        // Initial keys aren't derived here. That's left until the application accepts or refuses
+        // the attempt, as most of the cost of an Initial that is retried or ignored would be in the
+        // keys. For the same reason, the Initials turned down below get no close in response:
+        // encrypting one takes those keys, and a flood of such packets would starve packet
+        // processing for existing connections.
+        if !self.is_valid_initial_dst_cid(header) {
+            debug!(
+                "ignoring initial with invalid DCID length {}",
+                header.dst_cid.len()
+            );
             return None;
         }
 
-        let Header::Initial(header) = packet.header else {
-            panic!("non-initial packet in handle_first_packet()");
-        };
-
-        let server_config = self.server_config.as_ref().unwrap().clone();
-
-        let token = match IncomingToken::from_header(&header, &server_config, addresses.remote) {
+        let (version, src_cid) = (header.version, header.src_cid);
+        // Header protection doesn't cover the token
+        let token = match IncomingToken::from_header(
+            dst_cid,
+            event.first_decode.initial_token(),
+            &server_config,
+            addresses.remote,
+        ) {
             Ok(token) => token,
             Err(InvalidRetryTokenError) => {
-                debug!("rejecting invalid retry token");
-                return Some(DatagramEvent::Response(self.initial_close(
-                    header.version,
-                    addresses,
-                    &crypto,
-                    header.src_cid,
-                    TransportError::INVALID_TOKEN(""),
-                    buf,
-                )));
+                // RFC 9000 §8.1.2 recommends closing with INVALID_TOKEN, and allows discarding the
+                // packet, which leaves the client to time out
+                debug!("ignoring initial with invalid retry token");
+                return None;
             }
         };
 
         let incoming_idx = self.incoming_buffers.insert(IncomingBuffer {
-            server_config,
+            server_config: server_config.clone(),
             datagrams: Vec::new(),
             total_bytes: 0,
         });
-        self.index
-            .insert_initial_incoming(header.dst_cid, incoming_idx);
+        self.index.insert_initial_incoming(dst_cid, incoming_idx);
 
         Some(DatagramEvent::NewConnection(Incoming {
             received_at: event.now,
             addresses,
             ecn: event.ecn,
-            packet: InitialPacket {
-                header,
-                header_data: packet.header_data,
-                payload: packet.payload,
-            },
+            packet: FirstPacket::Protected(event.first_decode),
             rest: event.remaining,
-            crypto,
+            server_config,
+            version,
+            dst_cid,
+            src_cid,
             token,
             incoming_idx,
             improper_drop_warner: IncomingImproperDropWarner,
@@ -586,18 +567,13 @@ impl Endpoint {
     ) -> Result<Accepting, Box<AcceptError>> {
         let remote_address_validated = incoming.remote_address_validated();
 
-        let packet_number = incoming.packet.header.number.expand(0);
-        let InitialHeader {
+        let Incoming {
             src_cid,
             dst_cid,
             version,
             ..
-        } = incoming.packet.header;
-        let server_config = server_config.unwrap_or_else(|| {
-            self.incoming_buffers[incoming.incoming_idx]
-                .server_config
-                .clone()
-        });
+        } = incoming;
+        let server_config = server_config.unwrap_or_else(|| incoming.server_config.clone());
 
         if server_config
             .transport
@@ -617,33 +593,14 @@ impl Endpoint {
 
         if self.cids_exhausted() {
             debug!("refusing connection");
-            let response = self.initial_close(
-                version,
-                incoming.addresses,
-                &incoming.crypto,
-                src_cid,
-                TransportError::CONNECTION_REFUSED(""),
-                buf,
-            );
-            self.ignore(incoming);
+            let response = self.refuse(incoming, buf);
             return Err(Box::new(AcceptError {
                 cause: ConnectionError::CidsExhausted,
                 response: Some(response),
             }));
         }
 
-        if incoming
-            .crypto
-            .packet
-            .remote
-            .decrypt(
-                packet_number,
-                &incoming.packet.header_data,
-                &mut incoming.packet.payload,
-            )
-            .is_err()
-        {
-            debug!(packet_number, "failed to authenticate initial packet");
+        if !incoming.decrypt() {
             self.ignore(incoming);
             return Err(Box::new(AcceptError {
                 cause: TransportError::PROTOCOL_VIOLATION("authentication failed").into(),
@@ -683,12 +640,19 @@ impl Endpoint {
             ecn,
             packet,
             rest,
-            crypto,
             incoming_idx,
             improper_drop_warner,
             ..
         } = incoming;
         improper_drop_warner.dismiss();
+        let FirstPacket::Decrypted(first) = packet else {
+            unreachable!("first packet was decrypted above");
+        };
+        let DecryptedInitial {
+            packet,
+            number: packet_number,
+            crypto,
+        } = *first;
 
         let mut rng_seed = [0; 32];
         self.rng.fill_bytes(&mut rng_seed);
@@ -801,43 +765,22 @@ impl Endpoint {
     }
 
     /// Check if we should refuse a connection attempt regardless of the packet's contents
-    fn early_validate_first_packet(
-        &mut self,
-        header: &ProtectedInitialHeader,
-    ) -> Result<(), TransportError> {
+    fn is_valid_initial_dst_cid(&self, header: &ProtectedInitialHeader) -> bool {
         // RFC9000 §7.2 dictates that initial (client-chosen) destination CIDs must be at least 8
         // bytes. If this is a Retry packet, then the length must instead match our usual CID
         // length. If we ever issue non-Retry address validation tokens via `NEW_TOKEN`, then we'll
         // also need to validate CID length for those after decoding the token.
-        if header.dst_cid.len() < 8
-            && (header.token_pos.is_empty()
-                || header.dst_cid.len() != self.local_cid_generator.cid_len())
-        {
-            debug!(
-                "rejecting connection due to invalid DCID length {}",
-                header.dst_cid.len()
-            );
-            return Err(TransportError::PROTOCOL_VIOLATION(
-                "invalid destination CID length",
-            ));
-        }
-
-        Ok(())
+        header.dst_cid.len() >= 8
+            || (!header.token_pos.is_empty()
+                && header.dst_cid.len() == self.local_cid_generator.cid_len())
     }
 
     /// Reject this incoming connection attempt
     pub fn refuse(&mut self, incoming: Incoming, buf: &mut Vec<u8>) -> Transmit {
-        self.remove_incoming_state(&incoming);
-        incoming.improper_drop_warner.dismiss();
-
-        self.initial_close(
-            incoming.packet.header.version,
-            incoming.addresses,
-            &incoming.crypto,
-            incoming.packet.header.src_cid,
-            TransportError::CONNECTION_REFUSED(""),
-            buf,
-        )
+        let local_id = self.local_cid_generator.generate_cid();
+        let transmit = incoming.refusal(local_id, buf);
+        self.ignore(incoming);
+        transmit
     }
 
     /// Respond with a retry packet, requiring the client to retry with address validation
@@ -848,49 +791,15 @@ impl Endpoint {
             return Err(RetryError(Box::new(incoming)));
         }
 
-        let server_config = self.incoming_buffers[incoming.incoming_idx]
-            .server_config
-            .clone();
-        self.remove_incoming_state(&incoming);
-        incoming.improper_drop_warner.dismiss();
-
-        // First Initial
         // The peer will use this as the DCID of its following Initials. Initial DCIDs are
         // looked up separately from Handshake/Data DCIDs, so there is no risk of collision
         // with established connections. In the unlikely event that a collision occurs
         // between two connections in the initial phase, both will fail fast and may be
         // retried by the application layer.
         let loc_cid = self.local_cid_generator.generate_cid();
-
-        let payload = TokenPayload::Retry {
-            address: incoming.addresses.remote,
-            orig_dst_cid: incoming.packet.header.dst_cid,
-            issued: server_config.time_source.now(),
-        };
-        let token = Token::new(payload, &mut self.rng).encode(&*server_config.token_key);
-
-        let header = Header::Retry {
-            src_cid: loc_cid,
-            dst_cid: incoming.packet.header.src_cid,
-            version: incoming.packet.header.version,
-        };
-
-        let encode = header.encode(buf);
-        buf.put_slice(&token);
-        buf.extend_from_slice(&server_config.crypto.retry_tag(
-            incoming.packet.header.version,
-            incoming.packet.header.dst_cid,
-            buf,
-        ));
-        encode.finish(buf, &*incoming.crypto.header.local, None);
-
-        Ok(Transmit {
-            destination: incoming.addresses.remote,
-            ecn: None,
-            size: buf.len(),
-            segment_size: None,
-            src_ip: incoming.addresses.local_ip,
-        })
+        let transmit = incoming.retry_packet(loc_cid, &mut self.rng, buf);
+        self.ignore(incoming);
+        Ok(transmit)
     }
 
     /// Ignore this incoming connection attempt, not sending any packet in response
@@ -898,14 +807,27 @@ impl Endpoint {
     /// Doing this actively, rather than merely dropping the [`Incoming`], is necessary to prevent
     /// memory leaks due to state within [`Endpoint`] tracking the incoming connection.
     pub fn ignore(&mut self, incoming: Incoming) {
-        self.remove_incoming_state(&incoming);
-        incoming.improper_drop_warner.dismiss();
+        self.release(incoming.ignore());
     }
 
-    /// Remove endpoint state associated with an `Incoming`.
-    fn remove_incoming_state(&mut self, incoming: &Incoming) {
-        self.index.remove_initial(incoming.packet.header.dst_cid);
-        self.remove_incoming_buffer(incoming.incoming_idx);
+    /// Create a [`Responder`] for connection attempts made to this endpoint
+    pub fn responder(&mut self) -> Responder {
+        let mut seed = [0; 32];
+        self.rng.fill_bytes(&mut seed);
+        Responder {
+            cid_generator: (self.config.connection_id_generator_factory.as_ref())(),
+            rng: StdRng::from_seed(seed),
+        }
+    }
+
+    /// Forget a connection attempt that was answered by a [`Responder`], or ignored
+    ///
+    /// Until then the attempt counts toward [`ServerConfig::max_incoming()`], and datagrams
+    /// addressed to it are buffered.
+    pub fn release(&mut self, release: IncomingRelease) {
+        self.index.remove_initial(release.dst_cid);
+        self.remove_incoming_buffer(release.incoming_idx);
+        release.improper_drop_warner.dismiss();
     }
 
     fn remove_incoming_buffer(&mut self, incoming_idx: usize) -> IncomingBuffer {
@@ -1027,28 +949,7 @@ impl Endpoint {
         // shouldn't respond, and if it does, and the CID collides, we'll just drop the
         // unexpected response.
         let local_id = self.local_cid_generator.generate_cid();
-        let number = PacketNumber::U8(0);
-        let header = Header::Initial(InitialHeader {
-            dst_cid: remote_id,
-            src_cid: local_id,
-            number,
-            token: Bytes::new(),
-            version,
-        });
-
-        let partial_encode = header.encode(buf);
-        let max_len =
-            INITIAL_MTU as usize - partial_encode.header_len - crypto.packet.local.tag_len();
-        frame::Close::from(reason).encode(buf, max_len);
-        buf.resize(buf.len() + crypto.packet.local.tag_len(), 0);
-        partial_encode.finish(buf, &*crypto.header.local, Some((0, &*crypto.packet.local)));
-        Transmit {
-            destination: addresses.remote,
-            ecn: None,
-            size: buf.len(),
-            segment_size: None,
-            src_ip: addresses.local_ip,
-        }
+        encode_initial_close(version, addresses, crypto, remote_id, local_id, reason, buf)
     }
 
     /// Access the configuration used by this endpoint
@@ -1267,6 +1168,39 @@ pub(crate) struct ConnectionMeta {
     reset_token: Option<(SocketAddr, ResetToken)>,
 }
 
+/// Encode a close in an Initial packet sent from `local_id`
+fn encode_initial_close(
+    version: u32,
+    addresses: FourTuple,
+    crypto: &Keys,
+    remote_id: ConnectionId,
+    local_id: ConnectionId,
+    reason: TransportError,
+    buf: &mut Vec<u8>,
+) -> Transmit {
+    let number = PacketNumber::U8(0);
+    let header = Header::Initial(InitialHeader {
+        dst_cid: remote_id,
+        src_cid: local_id,
+        number,
+        token: Bytes::new(),
+        version,
+    });
+
+    let partial_encode = header.encode(buf);
+    let max_len = INITIAL_MTU as usize - partial_encode.header_len - crypto.packet.local.tag_len();
+    frame::Close::from(reason).encode(buf, max_len);
+    buf.resize(buf.len() + crypto.packet.local.tag_len(), 0);
+    partial_encode.finish(buf, &*crypto.header.local, Some((0, &*crypto.packet.local)));
+    Transmit {
+        destination: addresses.remote,
+        ecn: None,
+        size: buf.len(),
+        segment_size: None,
+        src_ip: addresses.local_ip,
+    }
+}
+
 /// Internal identifier for a `Connection` currently associated with an endpoint
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub struct ConnectionHandle(pub usize);
@@ -1305,9 +1239,13 @@ pub struct Incoming {
     received_at: Instant,
     addresses: FourTuple,
     ecn: Option<EcnCodepoint>,
-    packet: InitialPacket,
+    packet: FirstPacket,
     rest: Option<BytesMut>,
-    crypto: Keys,
+    /// Configuration in effect when the first packet arrived
+    server_config: Arc<ServerConfig>,
+    version: u32,
+    dst_cid: ConnectionId,
+    src_cid: ConnectionId,
     token: IncomingToken,
     incoming_idx: usize,
     improper_drop_warner: IncomingImproperDropWarner,
@@ -1349,6 +1287,124 @@ impl Incoming {
     pub fn orig_dst_cid(&self) -> ConnectionId {
         self.token.orig_dst_cid
     }
+
+    /// Remove packet protection from the first packet, ahead of accepting the attempt
+    ///
+    /// Accepting does this itself if it wasn't done before, so calling this is optional. It needs
+    /// no access to the [`Endpoint`], and can therefore run concurrently with other operations on
+    /// it, e.g. outside a lock guarding it. Initial keys are derived here, which is most of what an
+    /// endpoint spends on an attempt before its handshake starts.
+    ///
+    /// Returns whether the packet is a valid Initial. If it isn't, accepting the attempt fails.
+    pub fn decrypt(&mut self) -> bool {
+        let partial = match mem::replace(&mut self.packet, FirstPacket::Invalid) {
+            FirstPacket::Protected(partial) => partial,
+            packet => {
+                self.packet = packet;
+                return matches!(self.packet, FirstPacket::Decrypted(_));
+            }
+        };
+
+        let Ok(crypto) = self
+            .server_config
+            .crypto
+            .initial_keys(self.version, self.dst_cid)
+        else {
+            return false;
+        };
+        let Some(mut packet) = unprotect_initial(partial, &crypto) else {
+            return false;
+        };
+        let number = packet.header.number.expand(0);
+        if crypto
+            .packet
+            .remote
+            .decrypt(number, &packet.header_data, &mut packet.payload)
+            .is_err()
+        {
+            debug!(
+                packet_number = number,
+                "failed to authenticate initial packet"
+            );
+            return false;
+        }
+
+        self.packet = FirstPacket::Decrypted(Box::new(DecryptedInitial {
+            packet,
+            number,
+            crypto,
+        }));
+        true
+    }
+
+    /// Ignore this connection attempt, not sending any packet in response
+    ///
+    /// Unlike [`Endpoint::ignore()`], this needs no access to the endpoint. The attempt stays known
+    /// to it until the result is passed to [`Endpoint::release()`].
+    pub fn ignore(self) -> IncomingRelease {
+        IncomingRelease {
+            dst_cid: self.dst_cid,
+            incoming_idx: self.incoming_idx,
+            improper_drop_warner: self.improper_drop_warner,
+        }
+    }
+
+    /// Encode a Retry packet sent from `loc_cid`
+    fn retry_packet(&self, loc_cid: ConnectionId, rng: &mut StdRng, buf: &mut Vec<u8>) -> Transmit {
+        let payload = TokenPayload::Retry {
+            address: self.addresses.remote,
+            orig_dst_cid: self.dst_cid,
+            issued: self.server_config.time_source.now(),
+        };
+        let token = Token::new(payload, rng).encode(&*self.server_config.token_key);
+
+        let header = Header::Retry {
+            src_cid: loc_cid,
+            dst_cid: self.src_cid,
+            version: self.version,
+        };
+
+        header.encode(buf);
+        buf.put_slice(&token);
+        buf.extend_from_slice(&self.server_config.crypto.retry_tag(
+            self.version,
+            self.dst_cid,
+            buf,
+        ));
+
+        Transmit {
+            destination: self.addresses.remote,
+            ecn: None,
+            size: buf.len(),
+            segment_size: None,
+            src_ip: self.addresses.local_ip,
+        }
+    }
+
+    /// Encode a close refusing the attempt, sent from `local_id`
+    fn refusal(&self, local_id: ConnectionId, buf: &mut Vec<u8>) -> Transmit {
+        let derived;
+        let crypto = match &self.packet {
+            FirstPacket::Decrypted(first) => &first.crypto,
+            FirstPacket::Protected(_) | FirstPacket::Invalid => {
+                derived = self
+                    .server_config
+                    .crypto
+                    .initial_keys(self.version, self.dst_cid)
+                    .expect("version was accepted when the first packet arrived");
+                &derived
+            }
+        };
+        encode_initial_close(
+            self.version,
+            self.addresses,
+            crypto,
+            self.src_cid,
+            local_id,
+            TransportError::CONNECTION_REFUSED(""),
+            buf,
+        )
+    }
 }
 
 impl fmt::Debug for Incoming {
@@ -1363,6 +1419,117 @@ impl fmt::Debug for Incoming {
             // improper drop warner contains no information
             .finish_non_exhaustive()
     }
+}
+
+/// Answers connection attempts for an [`Endpoint`], without access to it
+///
+/// [`Endpoint::retry()`] and [`Endpoint::refuse()`] hold the endpoint for all of their work, most
+/// of which is building a packet. A `Responder` builds the same packets on its own, so that this
+/// can run concurrently with other operations on the endpoint, e.g. outside a lock guarding it.
+/// The endpoint is involved only afterwards, and only to forget the attempt: each response comes
+/// with an [`IncomingRelease`] that must be passed to [`Endpoint::release()`].
+///
+/// Created by [`Endpoint::responder()`].
+pub struct Responder {
+    cid_generator: Box<dyn ConnectionIdGenerator>,
+    rng: StdRng,
+}
+
+impl Responder {
+    /// Respond with a retry packet, requiring the client to retry with address validation
+    ///
+    /// Errors if `incoming.may_retry()` is false.
+    pub fn retry(
+        &mut self,
+        incoming: Incoming,
+        buf: &mut Vec<u8>,
+    ) -> Result<(Transmit, IncomingRelease), RetryError> {
+        if !incoming.may_retry() {
+            return Err(RetryError(Box::new(incoming)));
+        }
+
+        let loc_cid = self.cid_generator.generate_cid();
+        let transmit = incoming.retry_packet(loc_cid, &mut self.rng, buf);
+        Ok((transmit, incoming.ignore()))
+    }
+
+    /// Reject this incoming connection attempt
+    pub fn refuse(&mut self, incoming: Incoming, buf: &mut Vec<u8>) -> (Transmit, IncomingRelease) {
+        let local_id = self.cid_generator.generate_cid();
+        let transmit = incoming.refusal(local_id, buf);
+        (transmit, incoming.ignore())
+    }
+}
+
+impl fmt::Debug for Responder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Responder").finish_non_exhaustive()
+    }
+}
+
+/// What an [`Endpoint`] still holds for a connection attempt that was answered or ignored without
+/// it
+///
+/// Must be passed to [`Endpoint::release()`], to prevent memory leaks due to state within the
+/// endpoint tracking the attempt.
+#[must_use = "the endpoint keeps state for the attempt until this is passed to Endpoint::release()"]
+pub struct IncomingRelease {
+    dst_cid: ConnectionId,
+    incoming_idx: usize,
+    improper_drop_warner: IncomingImproperDropWarner,
+}
+
+impl fmt::Debug for IncomingRelease {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IncomingRelease")
+            .field("dst_cid", &self.dst_cid)
+            .field("incoming_idx", &self.incoming_idx)
+            // improper drop warner contains no information
+            .finish()
+    }
+}
+
+/// First packet of an [`Incoming`], from which packet protection is removed only once needed
+enum FirstPacket {
+    /// As received
+    Protected(PartialDecode),
+    /// With header protection removed and the payload decrypted
+    Decrypted(Box<DecryptedInitial>),
+    /// Not a valid Initial packet
+    Invalid,
+}
+
+struct DecryptedInitial {
+    packet: InitialPacket,
+    number: u64,
+    /// Initial keys, retained to send a close if the connection can't be established
+    crypto: Keys,
+}
+
+/// Remove header protection from an Initial packet, if it is a valid one
+fn unprotect_initial(partial: PartialDecode, crypto: &Keys) -> Option<InitialPacket> {
+    let packet = match partial.finish(Some(&*crypto.header.remote)) {
+        Ok(packet) => packet,
+        Err(e) => {
+            trace!("unable to decode initial packet: {}", e);
+            return None;
+        }
+    };
+
+    if !packet.reserved_bits_valid() {
+        debug!("dropping connection attempt with invalid reserved bits");
+        return None;
+    }
+
+    let Header::Initial(header) = packet.header else {
+        panic!("non-initial first packet");
+    };
+
+    Some(InitialPacket {
+        header,
+        header_data: packet.header_data,
+        payload: packet.payload,
+    })
 }
 
 struct IncomingImproperDropWarner;

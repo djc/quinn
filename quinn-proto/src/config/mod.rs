@@ -73,6 +73,10 @@ impl EndpointConfig {
     /// connections involving that  `Endpoint`. A custom CID generator allows applications to embed
     /// information in local connection IDs, e.g. to support stateless packet-level load balancers.
     ///
+    /// Called once more for each [`Responder`](crate::Responder) of that `Endpoint`, which uses
+    /// its generator for the source CIDs of the Retry and close packets it builds. No connection
+    /// comes to own such a CID.
+    ///
     /// Defaults to [`HashedConnectionIdGenerator`].
     pub fn cid_generator(
         &mut self,
