@@ -97,6 +97,10 @@ enum ConnectionEvent {
         error_code: VarInt,
         reason: bytes::Bytes,
     },
+    Datagram {
+        event: proto::ConnectionEvent,
+        permits: [tokio::sync::OwnedSemaphorePermit; 2],
+    },
     Proto(proto::ConnectionEvent),
     Rebind(Pin<Box<dyn UdpSender>>),
 }

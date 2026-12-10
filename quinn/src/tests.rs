@@ -2132,3 +2132,6 @@ unsafe fn drop_waker(data: *const ()) {
     // SAFETY: pointer always comes from `Arc::into_raw()` (see `raw_waker()`)
     drop(unsafe { Arc::<WakeCounter>::from_raw(data as *const WakeCounter) });
 }
+
+#[path = "datagram_queue_tests.rs"]
+mod datagram_queue;
