@@ -551,6 +551,9 @@ impl Connection {
         let mut pad_datagram_to_mtu = false;
         let mut congestion_blocked = false;
 
+        let slow_start = self.path.in_slow_start();
+        self.path.pacing.set_slow_start(slow_start);
+
         // Iterate over all spaces and find data to send
         // This loop will potentially spend multiple iterations in the same `SpaceId`, so we use a
         // peekable iterator and advance it explicitly

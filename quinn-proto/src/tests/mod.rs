@@ -913,6 +913,36 @@ fn slow_start_does_not_outgrow_small_flight() {
 }
 
 #[test]
+fn slow_start_paces_two_windows_per_rtt() {
+    let _guard = subscribe();
+
+    // Keep `current_mtu` pinned to `INITIAL_MTU`, so that the first packet's size is known
+    let mut transport = TransportConfig::default();
+    transport.mtu_discovery_config(None);
+    let mut config = client_config();
+    config.transport = Arc::new(transport);
+
+    let mut pair = Pair::default();
+    pair.latency = Duration::from_millis(50);
+    let (client_ch, _) = pair.connect_with(config);
+    let path = pair.client_conn_mut(client_ch).stats().path;
+
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    pair.client_send(client_ch, s).write(&[42; 12000]).unwrap();
+    pair.drive_client();
+    assert_eq!(pair.server.inbound.len(), 1, "a single packet per burst");
+
+    let pause = pair.client.next_wakeup().unwrap() - pair.time;
+    let expected = path
+        .rtt
+        .mul_f64(f64::from(INITIAL_MTU) / path.cwnd as f64 / 2.0);
+    assert!(
+        pause.abs_diff(expected) < Duration::from_millis(1),
+        "expected ≈ {expected:?}, got {pause:?}"
+    );
+}
+
+#[test]
 fn high_latency_handshake() {
     let _guard = subscribe();
     let mut pair = Pair::default();
@@ -5706,6 +5736,8 @@ fn late_data_packet_is_a_spurious_congestion_event() {
     }
 
     pair.server.inbound.extend(held);
+    // Acknowledge the late packet before an ACK from the client lets the server forget it
+    pair.drive_server();
     pair.client_send(client_ch, c).write(&[0; 2000]).unwrap();
     pair.drive();
     let stats = pair.client_conn_mut(client_ch).stats();
