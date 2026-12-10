@@ -30,7 +30,7 @@ use crate::{
     cid_generator::{ConnectionIdGenerator, RandomConnectionIdGenerator},
     crypto::rustls::QuicServerConfig,
     frame::FrameStruct,
-    packet::{Header, InitialHeader, PacketNumber},
+    packet::{Header, InitialHeader, PacketNumber, SpaceId},
     shared::{ConnectionEventInner, DatagramConnectionEvent},
     transport_parameters::TransportParameters,
 };
@@ -3624,6 +3624,388 @@ fn big_cert_and_key() -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
     )
 }
 
+/// A probe timeout of the Handshake space sends Initial data that waits for the congestion window
+///
+/// The ServerHello takes two Initial packets, and the datagram with the first is lost. The client
+/// acknowledges the second, and cannot read the Handshake packets that came with it. The server
+/// declares the first lost while its congestion window is full of those: nothing of the Initial
+/// space is in flight, and its data waits. The probe timer fires twice before the server is asked
+/// for anything to send, as when its socket is not writable: of the probes of both timeouts, one is
+/// for the Initial space.
+#[cfg(feature = "rustls-aws-lc-rs")]
+#[test]
+fn handshake_timeout_sends_initial_data_held_back_by_the_window() {
+    let _guard = subscribe();
+    let window = SetWindow::new();
+    let (mut pair, client_ch, server_ch, _) = server_hello_head(&window, None);
+    window.set(SetWindow::CLOSED);
+    hold_back_head(&mut pair, server_ch);
+
+    let server = pair.server_conn_mut(server_ch);
+    let first = server.poll_timeout().unwrap();
+    server.handle_timeout(first);
+    let second = server.poll_timeout().unwrap();
+    server.handle_timeout(second);
+    pair.time = second;
+    pair.server.drive(pair.time, pair.client.addr);
+    let probes = pair.server.outbound.drain(..).collect::<Vec<_>>();
+    let sent = probes.iter().map(|(_, d)| coalesced(d)).collect::<Vec<_>>();
+    let with = |space: SpaceId| {
+        sent.iter()
+            .filter(|d| d.iter().any(|p| p.0 == space))
+            .count()
+    };
+    assert_eq!(
+        (
+            sent.len(),
+            with(SpaceId::Initial),
+            with(SpaceId::Handshake) > 0
+        ),
+        (4, 1, true),
+        "the probes of two probe timeouts of the Handshake space: {sent:?}"
+    );
+
+    // The probes reach the client, and the handshake completes
+    window.set(SetWindow::OPEN);
+    for (transmit, d) in probes {
+        let inbound = &mut pair.client.inbound;
+        inbound.push_back((pair.time + pair.latency, transmit.ecn, d.as_ref().into()));
+    }
+    pair.drive();
+    assert_matches!(
+        pair.client_conn_mut(client_ch).poll(),
+        Some(Event::HandshakeDataReady)
+    );
+    assert_matches!(
+        pair.client_conn_mut(client_ch).poll(),
+        Some(Event::Connected)
+    );
+}
+
+/// A probe timeout of the Handshake space sends nothing in an Initial space with nothing to send
+///
+/// The client gets the server's Initial packets alone, and the server none of the client's
+/// Handshake packets: the ServerHello is acknowledged before any probe timeout, the server keeps
+/// its Initial keys, and its Handshake packets stay in flight.
+#[test]
+fn handshake_timeout_leaves_an_initial_space_with_nothing_to_send_alone() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    pair.latency = Duration::from_millis(10);
+    pair.begin_connect(client_config());
+    let start = pair.time;
+    // When the server sent each datagram, and whether with an Initial packet
+    let mut sent = Vec::new();
+    while pair.time - start < Duration::from_secs(3) {
+        pair.client.drive(pair.time, pair.server.addr);
+        for (transmit, d) in pair.client.outbound.drain(..) {
+            if coalesced(&d).iter().all(|p| p.0 == SpaceId::Initial) {
+                let inbound = &mut pair.server.inbound;
+                inbound.push_back((pair.time + pair.latency, transmit.ecn, d.as_ref().into()));
+            }
+        }
+        pair.server.drive(pair.time, pair.client.addr);
+        for (transmit, d) in pair.server.outbound.drain(..) {
+            let packets = coalesced(&d);
+            sent.push((pair.time, packets[0].0 == SpaceId::Initial));
+            if let (SpaceId::Initial, len) = packets[0] {
+                let inbound = &mut pair.client.inbound;
+                inbound.push_back((pair.time + pair.latency, transmit.ecn, d[..len].into()));
+            }
+        }
+        match min_opt(pair.client.next_wakeup(), pair.server.next_wakeup()) {
+            Some(next) => pair.time = pair.time.max(next),
+            None => break,
+        }
+    }
+    // The datagrams after the first flight are the probes of the Handshake space
+    let later = sent.iter().filter(|(at, _)| *at > sent[0].0);
+    assert!(
+        later.clone().count() >= 2 && later.clone().all(|&(_, initial)| !initial),
+        "when the server sent datagrams, and whether with an Initial packet: {sent:?}"
+    );
+}
+
+/// A probe timeout of the Handshake space leaves Initial data in flight to the probe timeouts of
+/// its own space
+///
+/// The server sends the head of the ServerHello again once it declares it lost, and that is lost
+/// as well: the Handshake packets of the first flight time out first.
+#[cfg(feature = "rustls-aws-lc-rs")]
+#[test]
+fn handshake_timeout_leaves_initial_data_in_flight_alone() {
+    let _guard = subscribe();
+    let (mut pair, _, _, _) = server_hello_head(&SetWindow::new(), None);
+    pair.time += pair.latency;
+    pair.drive_client();
+    // The datagrams of the next two times the server sends
+    let mut sent = Vec::new();
+    while sent.len() < 2 {
+        pair.time = pair.time.max(pair.server.next_wakeup().unwrap());
+        pair.server.drive(pair.time, pair.client.addr);
+        let datagrams = pair.server.outbound.drain(..);
+        let datagrams = datagrams.map(|(_, d)| coalesced(&d)).collect::<Vec<_>>();
+        if !datagrams.is_empty() {
+            sent.push(datagrams);
+        }
+    }
+    let initial = |d: &Vec<(SpaceId, usize)>| d.iter().any(|p| p.0 == SpaceId::Initial);
+    assert!(
+        matches!(&sent[0][..], [d] if initial(d))
+            && sent[1].len() == 2
+            && !sent[1].iter().any(initial),
+        "the head of the ServerHello sent again, and the probes of the Handshake space: {sent:?}"
+    );
+}
+
+/// A probe timeout of the Handshake space sends no probe for the Initial space once its keys are
+/// gone, even with Initial data waiting
+///
+/// The server declares the head of the ServerHello lost while its congestion window is full. The
+/// client gets it after all, and the first Handshake packet again, which it can read now: its
+/// acknowledgment makes the server discard its Initial keys, with the Initial data still waiting.
+/// The other Handshake packets, which a large certificate takes, are lost.
+#[cfg(feature = "rustls-aws-lc-rs")]
+#[test]
+fn handshake_timeout_sends_no_initial_probe_without_initial_keys() {
+    let _guard = subscribe();
+    let window = SetWindow::new();
+    let (mut pair, _, server_ch, head) = server_hello_head(&window, Some(big_cert_and_key()));
+    let first = pair.client.inbound[0].2.clone();
+    let packets = coalesced(&first).iter().map(|p| p.0).collect::<Vec<_>>();
+    assert_eq!(packets, [SpaceId::Initial, SpaceId::Handshake]);
+    window.set(SetWindow::CLOSED);
+    hold_back_head(&mut pair, server_ch);
+
+    pair.time += pair.latency;
+    for d in [BytesMut::from(&head[..]), first] {
+        pair.client.inbound.push_back((pair.time, None, d));
+    }
+    pair.drive_client();
+    pair.time += pair.latency;
+    pair.server.drive(pair.time, pair.client.addr);
+    assert!(pair.server.outbound.is_empty());
+
+    pair.time = pair.time.max(pair.server.next_wakeup().unwrap());
+    pair.server.drive(pair.time, pair.client.addr);
+    let sent = pair.server.outbound.drain(..);
+    let sent = sent.map(|(_, d)| coalesced(&d)).collect::<Vec<_>>();
+    let handshake = sent
+        .iter()
+        .filter(|d| d.iter().any(|p| p.0 == SpaceId::Handshake));
+    assert_eq!(
+        handshake.count(),
+        2,
+        "the probes of a probe timeout of the Handshake space: {sent:?}"
+    );
+}
+
+/// A client with the Handshake keys sends its anti-deadlock probe in a Handshake packet, Initial
+/// data waiting for its congestion window or not (RFC 9002 §6.2.2.1)
+///
+/// The ClientHello takes two Initial packets, and the datagram with the first is held back. The
+/// server acknowledges the second, and the client declares the first lost while its window is
+/// full. The server gets it after all, and the client gets the Initial packets of the answer alone.
+#[cfg(feature = "rustls-aws-lc-rs")]
+#[test]
+fn anti_deadlock_probe_is_a_handshake_packet_with_initial_data_waiting() {
+    let _guard = subscribe();
+    let window = SetWindow::new();
+    let (mut server, mut client) = pq_configs(None);
+    client.transport = Arc::new(window.transport());
+    // The server's pacer leaves it alone
+    server.transport = Arc::new(SetWindow::new().transport());
+    let mut pair = Pair::new(Default::default(), server);
+    pair.latency = Duration::from_millis(10);
+    let client_ch = pair.begin_connect(client);
+    pair.drive_client();
+    let (_, ecn, held) = pair.server.inbound.pop_front().unwrap();
+    assert_eq!(pair.server.inbound.len(), 1, "datagrams of the ClientHello");
+    window.set(SetWindow::CLOSED);
+    pair.time += pair.latency;
+    pair.drive_server();
+    while pair.client_conn_mut(client_ch).stats().path.lost_packets == 0 {
+        pair.time = pair.time.max(pair.client.next_wakeup().unwrap());
+        pair.drive_client();
+        assert!(pair.server.inbound.is_empty());
+    }
+
+    pair.time += pair.latency;
+    pair.server.inbound.push_back((pair.time, ecn, held));
+    pair.server.drive(pair.time, pair.client.addr);
+    for (transmit, d) in pair.server.outbound.drain(..) {
+        let packets = coalesced(&d).into_iter();
+        let initial = packets.take_while(|p| p.0 == SpaceId::Initial);
+        let len = initial.map(|p| p.1).sum::<usize>();
+        if len > 0 {
+            let inbound = &mut pair.client.inbound;
+            inbound.push_back((pair.time + pair.latency, transmit.ecn, d[..len].into()));
+        }
+    }
+    pair.time += pair.latency;
+    pair.drive_client();
+    assert!(pair.server.inbound.is_empty());
+
+    pair.time = pair.time.max(pair.client.next_wakeup().unwrap());
+    pair.client.drive(pair.time, pair.server.addr);
+    let sent = pair.client.outbound.drain(..);
+    let sent = sent.map(|(_, d)| coalesced(&d)).collect::<Vec<_>>();
+    assert!(
+        sent.iter().flatten().any(|p| p.0 == SpaceId::Handshake),
+        "the anti-deadlock probe of the client: {sent:?}"
+    );
+}
+
+/// Starts a handshake whose ServerHello takes two Initial packets, the server with `window` as its
+/// congestion controller, and runs it until the server has sent its first flight
+///
+/// Returns the pair, the client's and the server's connection, and the datagram with the head of
+/// the ServerHello, a full-size one with an Initial packet alone. The rest of the flight is on its
+/// way to the client.
+#[cfg(feature = "rustls-aws-lc-rs")]
+fn server_hello_head(
+    window: &SetWindow,
+    identity: Option<(CertificateDer<'static>, PrivateKeyDer<'static>)>,
+) -> (Pair, ConnectionHandle, ConnectionHandle, Bytes) {
+    let (mut server, mut client) = pq_configs(identity);
+    let mut transport = window.transport();
+    transport.deterministic_packet_numbers(true);
+    server.transport = Arc::new(transport);
+    // The client's probe timeouts come long after those of the server, and its pacer leaves it
+    // alone
+    let mut transport = SetWindow::new().transport();
+    transport.initial_rtt(Duration::from_secs(10));
+    client.transport = Arc::new(transport);
+    let mut pair = Pair::new(Default::default(), server);
+    pair.latency = Duration::from_millis(10);
+    let client_ch = pair.begin_connect(client);
+    pair.drive_client();
+    pair.time += pair.latency;
+    pair.server.drive(pair.time, pair.client.addr);
+    let server_ch = *pair.server.connections.keys().next().unwrap();
+    let mut heads = Vec::new();
+    for (transmit, d) in pair.server.outbound.drain(..) {
+        let full = usize::from(MIN_INITIAL_SIZE);
+        if matches!(coalesced(&d)[..], [(SpaceId::Initial, len)] if len >= full) {
+            heads.push(d);
+        } else {
+            let inbound = &mut pair.client.inbound;
+            inbound.push_back((pair.time + pair.latency, transmit.ecn, d.as_ref().into()));
+        }
+    }
+    assert_eq!(heads.len(), 1, "datagrams with the head of the ServerHello");
+    (pair, client_ch, server_ch, heads.pop().unwrap())
+}
+
+/// Has the client acknowledge what it got of the server's first flight, and runs the server until
+/// it declares the head of the ServerHello lost, which its full congestion window holds back
+#[cfg(feature = "rustls-aws-lc-rs")]
+fn hold_back_head(pair: &mut Pair, server_ch: ConnectionHandle) {
+    pair.time += pair.latency;
+    pair.drive_client();
+    while pair.server_conn_mut(server_ch).stats().path.lost_packets == 0 {
+        pair.time = pair.time.max(pair.server.next_wakeup().unwrap());
+        pair.server.drive(pair.time, pair.client.addr);
+        assert!(pair.server.outbound.is_empty());
+    }
+}
+
+/// Server and client configs that agree on X25519MLKEM768 only, which takes two Initial packets for
+/// the ServerHello as for the ClientHello; the server has the certificate of `identity`, or the
+/// default one
+#[cfg(feature = "rustls-aws-lc-rs")]
+fn pq_configs(
+    identity: Option<(CertificateDer<'static>, PrivateKeyDer<'static>)>,
+) -> (ServerConfig, ClientConfig) {
+    use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
+
+    use crate::crypto::rustls::QuicClientConfig;
+
+    let (cert, key) = identity.unwrap_or_else(|| {
+        (
+            CERTIFIED_KEY.cert.der().clone(),
+            PrivateKeyDer::Pkcs8(CERTIFIED_KEY.signing_key.serialize_der().into()),
+        )
+    });
+    let mut provider = default_provider();
+    provider.kx_groups = vec![kx_group::X25519MLKEM768];
+    let provider = Arc::new(provider);
+    let tls = rustls::ServerConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.clone()], key)
+        .unwrap();
+    let server = ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls).unwrap()));
+    let mut roots = RootCertStore::empty();
+    roots.add(cert).unwrap();
+    let tls = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let client = ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).unwrap()));
+    (server, client)
+}
+
+/// A congestion controller with the window that the test sets through a clone of it
+#[cfg(feature = "rustls-aws-lc-rs")]
+#[derive(Clone)]
+struct SetWindow(Arc<std::sync::atomic::AtomicU64>);
+
+#[cfg(feature = "rustls-aws-lc-rs")]
+impl SetWindow {
+    fn new() -> Self {
+        Self(Arc::new(Self::OPEN.into()))
+    }
+
+    fn set(&self, window: u64) {
+        self.0.store(window, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// A transport config with this congestion controller
+    fn transport(&self) -> TransportConfig {
+        let mut transport = TransportConfig::default();
+        transport.congestion_controller_factory(Arc::new(self.clone()));
+        transport
+    }
+
+    /// So large that the pacer leaves the endpoint alone as well
+    const OPEN: u64 = 1 << 32;
+    /// Without room for a datagram
+    const CLOSED: u64 = 1000;
+}
+
+#[cfg(feature = "rustls-aws-lc-rs")]
+impl congestion::Controller for SetWindow {
+    fn on_congestion_event(&mut self, _: Instant, _: Instant, _: bool, _: bool, _: u64) {}
+
+    fn on_mtu_update(&mut self, _: u16) {}
+
+    fn window(&self) -> u64 {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn clone_box(&self) -> Box<dyn congestion::Controller> {
+        Box::new(self.clone())
+    }
+
+    fn initial_window(&self) -> u64 {
+        Self::OPEN
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn std::any::Any> {
+        self
+    }
+}
+
+#[cfg(feature = "rustls-aws-lc-rs")]
+impl congestion::ControllerFactory for SetWindow {
+    fn build(self: Arc<Self>, _: Instant, _: u16) -> Box<dyn congestion::Controller> {
+        Box::new(self.as_ref().clone())
+    }
+}
+
 #[test]
 fn malformed_token_len() {
     let _guard = subscribe();
@@ -5669,4 +6051,22 @@ fn late_data_packet_is_a_spurious_congestion_event() {
     pair.drive();
     let stats = pair.client_conn_mut(client_ch).stats();
     assert_eq!(stats.path.spurious_congestion_events, 1);
+}
+
+/// The packets coalesced in a datagram: the packet number space and the length of each
+fn coalesced(datagram: &[u8]) -> Vec<(SpaceId, usize)> {
+    let mut packets = Vec::new();
+    let mut rest = Some(BytesMut::from(datagram));
+    while let Some(data) = rest {
+        let (packet, next) = PartialDecode::new(
+            data,
+            &FixedLengthConnectionIdParser::new(0),
+            DEFAULT_SUPPORTED_VERSIONS,
+            true,
+        )
+        .unwrap();
+        packets.push((packet.space().unwrap(), packet.len()));
+        rest = next;
+    }
+    packets
 }

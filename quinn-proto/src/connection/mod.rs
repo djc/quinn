@@ -1751,7 +1751,7 @@ impl Connection {
             "PTO fired"
         );
 
-        let count = match self.path.in_flight.ack_eliciting {
+        let mut count = match self.path.in_flight.ack_eliciting {
             // A PTO when we're not expecting any ACKs must be due to handshake anti-amplification
             // deadlock preventions
             0 => {
@@ -1761,6 +1761,20 @@ impl Connection {
             // Conventional loss probe
             _ => 2,
         };
+        // Initial data that waits to be sent, such as data declared lost, does not keep a probe
+        // timeout running for its space as packets in flight do. Behind a congestion window full
+        // of Handshake packets that the peer cannot read without that data, the handshake would
+        // stall until the idle timeout. One of the probes goes to the Initial space then, unless
+        // one is owed there already.
+        let initial = &mut self.spaces[SpaceId::Initial];
+        if count > 1
+            && initial.crypto.is_some()
+            && initial.loss_probes == 0
+            && !initial.pending.is_empty(&self.streams)
+        {
+            initial.loss_probes = 1;
+            count -= 1;
+        }
         self.spaces[space].loss_probes = self.spaces[space].loss_probes.saturating_add(count);
         self.pto_count = self.pto_count.saturating_add(1);
         self.set_loss_detection_timer(now);
