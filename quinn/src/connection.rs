@@ -33,7 +33,7 @@ use crate::{
 };
 use proto::{
     ConnectionError, ConnectionHandle, ConnectionStats, Dir, EndpointEvent, Side, StreamEvent,
-    StreamId, TransportError, TransportErrorCode, congestion::Controller,
+    StreamId, TransportConfig, TransportError, TransportErrorCode, congestion::Controller,
 };
 
 /// In-progress connection attempt future
@@ -612,6 +612,15 @@ impl Connection {
     /// The side of the connection (client or server)
     pub fn side(&self) -> Side {
         self.0.state.lock("side").inner.side()
+    }
+
+    /// Transport configuration in effect for this connection
+    pub fn transport_config(&self) -> Arc<TransportConfig> {
+        self.0
+            .state
+            .lock("transport_config")
+            .inner
+            .transport_config()
     }
 
     /// The peer's UDP address

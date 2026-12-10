@@ -1419,6 +1419,11 @@ impl Connection {
         self.side.side()
     }
 
+    /// Transport configuration in effect for this connection
+    pub fn transport_config(&self) -> Arc<TransportConfig> {
+        self.config.clone()
+    }
+
     /// The latest socket address for this connection's peer
     pub fn remote_address(&self) -> SocketAddr {
         self.path.remote

@@ -305,6 +305,13 @@ impl TransportConfig {
         self
     }
 
+    /// Get the current value of [`datagram_receive_buffer_size`][0]
+    ///
+    /// [0]: Self::datagram_receive_buffer_size
+    pub fn get_datagram_receive_buffer_size(&self) -> Option<usize> {
+        self.datagram_receive_buffer_size
+    }
+
     /// Maximum number of outgoing application datagram bytes to buffer
     ///
     /// While datagrams are sent ASAP, it is possible for an application to generate data faster
