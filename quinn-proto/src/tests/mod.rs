@@ -30,7 +30,7 @@ use crate::{
     cid_generator::{ConnectionIdGenerator, RandomConnectionIdGenerator},
     crypto::rustls::QuicServerConfig,
     frame::FrameStruct,
-    packet::{Header, InitialHeader, PacketNumber},
+    packet::{Header, InitialHeader, PacketNumber, SpaceId},
     shared::{ConnectionEventInner, DatagramConnectionEvent},
     transport_parameters::TransportParameters,
 };
@@ -3666,6 +3666,48 @@ fn loss_probe_requests_immediate_ack() {
     );
 }
 
+/// A client that discards its Initial keys with its first Handshake packet starts its probe
+/// timeouts over (RFC 9002 §6.2.2)
+///
+/// The server hears nothing until the client has probed three times. The client gets the answer
+/// to the probes of the third timeout, and what it sends from then on is lost.
+#[test]
+fn client_starts_over_when_it_sends_its_first_handshake_packet() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    pair.latency = Duration::from_millis(10);
+    let client_ch = pair.begin_connect(client_config());
+    for _ in 0..3 {
+        pair.client.drive(pair.time, pair.server.addr);
+        assert!(!pair.client.outbound.is_empty(), "the client sent nothing");
+        pair.client.outbound.clear();
+        pair.time = pair.client.next_wakeup().unwrap();
+    }
+    pair.drive_client();
+    pair.time += pair.latency;
+    pair.drive_server();
+    pair.time += pair.latency;
+    pair.client.drive(pair.time, pair.server.addr);
+    let sent = pair.client.outbound.drain(..);
+    let sent = sent.map(|(_, d)| coalesced(&d)).collect::<Vec<_>>();
+    assert!(
+        sent.iter().flatten().any(|p| p.0 == SpaceId::Handshake),
+        "the client sent no Handshake packet: {sent:?}"
+    );
+    let finished = pair.time;
+    while pair.client.outbound.is_empty() {
+        pair.time = pair.time.max(pair.client.next_wakeup().unwrap());
+        pair.client.drive(pair.time, pair.server.addr);
+    }
+    let waited = pair.time - finished;
+    let rtt = pair.client_conn_mut(client_ch).rtt();
+    assert!(
+        waited < 4 * rtt,
+        "after its first Handshake packet, the client waited {waited:?} for its probe timeout, \
+         with a round-trip time of {rtt:?}"
+    );
+}
+
 #[test]
 /// This is mostly a sanity check to ensure our testing code is correctly dropping packets above the
 /// pmtu
@@ -5669,4 +5711,22 @@ fn late_data_packet_is_a_spurious_congestion_event() {
     pair.drive();
     let stats = pair.client_conn_mut(client_ch).stats();
     assert_eq!(stats.path.spurious_congestion_events, 1);
+}
+
+/// The packets coalesced in a datagram: the packet number space and the length of each
+fn coalesced(datagram: &[u8]) -> Vec<(SpaceId, usize)> {
+    let mut packets = Vec::new();
+    let mut rest = Some(BytesMut::from(datagram));
+    while let Some(data) = rest {
+        let (packet, next) = PartialDecode::new(
+            data,
+            &FixedLengthConnectionIdParser::new(0),
+            DEFAULT_SUPPORTED_VERSIONS,
+            true,
+        )
+        .unwrap();
+        packets.push((packet.space().unwrap(), packet.len()));
+        rest = next;
+    }
+    packets
 }

@@ -2321,6 +2321,9 @@ impl Connection {
         for packet in sent_packets.into_values() {
             self.remove_in_flight(&packet);
         }
+        // Discarding keys indicates forward progress: the probe timeout starts over
+        // (RFC 9002 §6.2.2, appendix A.11)
+        self.pto_count = 0;
         self.set_loss_detection_timer(now)
     }
 
