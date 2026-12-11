@@ -115,7 +115,7 @@ impl PacketSpace {
     pub(super) fn maybe_queue_probe(
         &mut self,
         request_immediate_ack: bool,
-        streams: &StreamsState,
+        streams: &mut StreamsState,
     ) {
         if self.loss_probes == 0 {
             return;
@@ -134,10 +134,13 @@ impl PacketSpace {
 
         // Retransmit the data of the oldest in-flight packet
         for packet in self.sent_packets.values_mut() {
-            if !packet.retransmits.is_empty(streams) {
+            if !packet.retransmits.is_empty(streams) || !packet.stream_frames.is_empty() {
                 // Remove retransmitted data from the old packet so we don't end up retransmitting
                 // it *again* even if the copy we're sending now gets acknowledged.
                 self.pending |= mem::take(&mut packet.retransmits);
+                for frame in mem::take(&mut packet.stream_frames) {
+                    streams.retransmit(frame);
+                }
                 return;
             }
         }
