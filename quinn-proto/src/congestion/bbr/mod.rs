@@ -264,7 +264,8 @@ impl Bbr {
 
     fn get_target_cwnd(&self, gain: f32) -> u64 {
         let bw = self.max_bandwidth.get_estimate();
-        let bdp = self.min_rtt.as_micros().saturating_mul(u128::from(bw));
+        let rtt = self.min_rtt.max(MIN_BDP_RTT);
+        let bdp = rtt.as_micros().saturating_mul(u128::from(bw));
         let bdpf = bdp as f64;
         let cwnd = ((gain as f64 * bdpf) / 1_000_000f64) as u64;
         // BDP estimate will be zero if no bandwidth samples are available yet.
@@ -653,9 +654,35 @@ const K_MAX_INITIAL_CONGESTION_WINDOW: u64 = 200;
 const PROBE_RTT_BASED_ON_BDP: bool = true;
 const DRAIN_TO_TARGET: bool = true;
 
+/// Floor on the RTT used for the target window, so sub-millisecond paths aren't starved.
+const MIN_BDP_RTT: Duration = Duration::from_millis(1);
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn target_window_uses_min_bdp_rtt_floor() {
+        let mut bbr = Bbr::new(Arc::new(BbrConfig::default()), 1200);
+        bbr.min_rtt = Duration::from_micros(30);
+
+        // 120 KB sent and acknowledged per millisecond: 120 MB/s.
+        let start = Instant::now();
+        let interval = Duration::from_millis(1);
+        bbr.max_bandwidth.on_sent(start, 120_000);
+        bbr.max_bandwidth.on_sent(start + interval, 120_000);
+        bbr.max_bandwidth
+            .on_ack(start + interval * 2, start, 120_000, 0, false);
+        bbr.max_bandwidth.on_sent(start + interval * 2, 120_000);
+        bbr.max_bandwidth
+            .on_ack(start + interval * 3, start + interval, 120_000, 0, false);
+        let bw = bbr.max_bandwidth.get_estimate();
+        assert_eq!(bw, 120_000_000);
+
+        let expected = 2 * bw * MIN_BDP_RTT.as_micros() as u64 / 1_000_000;
+        assert!(expected > bbr.min_cwnd);
+        assert_eq!(bbr.get_target_cwnd(2.0), expected);
+    }
 
     #[test]
     fn ack_aggregation_does_not_overflow_after_long_idle_period() {
