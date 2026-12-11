@@ -42,6 +42,10 @@ pub(super) struct Pair {
     /// Number of spin bit flips
     pub(super) spins: u64,
     last_spin: bool,
+    /// Simulates receive batching by the client's datagrams reaching the server in shared buffers
+    ///
+    /// When set, each batch is recorded along with its size.
+    pub(super) client_batches: Option<Vec<(Bytes, usize)>>,
 }
 
 impl Pair {
@@ -85,6 +89,7 @@ impl Pair {
             spins: 0,
             last_spin: false,
             congestion_experienced: false,
+            client_batches: None,
         }
     }
 
@@ -141,6 +146,7 @@ impl Pair {
         let span = info_span!("client");
         let _guard = span.enter();
         self.client.drive(self.time, self.server.addr);
+        let first = self.server.inbound.len();
         for (packet, buffer) in self.client.outbound.drain(..) {
             let packet_size = packet_size(&packet, &buffer);
             if packet_size > self.mtu {
@@ -163,6 +169,9 @@ impl Pair {
                     buffer.as_ref().into(),
                 ));
             }
+        }
+        if let Some(batches) = &mut self.client_batches {
+            batch_datagrams(&mut self.server.inbound, first, batches);
         }
     }
 
@@ -753,6 +762,43 @@ fn set_congestion_experienced(
         true => EcnCodepoint::Ce,
         false => codepoint,
     })
+}
+
+/// Batches the datagrams in `inbound` from `first` on like UDP GRO, and makes each a slice of its
+/// batch, as `quinn` passes them to the endpoint
+///
+/// A batch is up to 64 datagrams and 64 KiB. Its datagrams are as large as the first one, except
+/// for the last, which may be smaller.
+fn batch_datagrams(
+    inbound: &mut VecDeque<(Instant, Option<EcnCodepoint>, BytesMut)>,
+    first: usize,
+    batches: &mut Vec<(Bytes, usize)>,
+) {
+    let datagrams = inbound.drain(first..).collect::<Vec<_>>();
+    let mut rest = &datagrams[..];
+    while let Some((_, _, head)) = rest.first() {
+        let stride = head.len();
+        let (mut count, mut size) = (1, stride);
+        while count < rest.len()
+            && count < 64
+            && rest[count - 1].2.len() == stride
+            && rest[count].2.len() <= stride
+            && size + rest[count].2.len() <= usize::from(u16::MAX)
+        {
+            size += rest[count].2.len();
+            count += 1;
+        }
+        let (batch, others) = rest.split_at(count);
+        let mut buffer = BytesMut::with_capacity(size);
+        for (_, _, datagram) in batch {
+            buffer.extend_from_slice(datagram);
+        }
+        for (time, ecn, datagram) in batch {
+            inbound.push_back((*time, *ecn, buffer.split_to(datagram.len())));
+        }
+        batches.push((buffer.freeze(), size));
+        rest = others;
+    }
 }
 
 lazy_static! {

@@ -29,6 +29,7 @@ use crate::{
     Duration, Instant,
     cid_generator::{ConnectionIdGenerator, RandomConnectionIdGenerator},
     crypto::rustls::QuicServerConfig,
+    endpoint::BUFFERED_DATAGRAM_OVERHEAD,
     frame::FrameStruct,
     shared::{ConnectionEventInner, DatagramConnectionEvent},
     transport_parameters::TransportParameters,
@@ -36,6 +37,7 @@ use crate::{
 mod util;
 use util::*;
 
+mod heap;
 mod token;
 
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
@@ -860,13 +862,18 @@ fn zero_rtt_rejection() {
     let _ = chunks.finalize();
 }
 
+/// Limit on the incoming buffer for [`test_zero_rtt_incoming_limit`]: room for three datagrams of
+/// 1200 bytes, each counted with what keeping it takes besides, and not for a fourth
+const ZERO_RTT_INCOMING_LIMIT: u64 = 4000 + 3 * BUFFERED_DATAGRAM_OVERHEAD;
+
 fn test_zero_rtt_incoming_limit<F: FnOnce(&mut ServerConfig)>(configure_server: F) {
-    // caller sets the server limit to 4000 bytes
+    // caller sets the server limit to `ZERO_RTT_INCOMING_LIMIT`
     // the client writes 8000 bytes
     const CLIENT_WRITES: usize = 8000;
     // this gets split across 8 packets
     // the first packet is stored in the Incoming
-    // the next three are incoming-buffered, bringing the incoming buffer size to 3600 bytes
+    // the next three are incoming-buffered: their 3600 bytes and what keeping each takes besides
+    // fill the incoming buffer to short of a fourth
     // the last four are dropped due to the buffering limit and must be retransmitted
     const EXPECTED_DROPPED: u64 = 4;
 
@@ -900,6 +907,10 @@ fn test_zero_rtt_incoming_limit<F: FnOnce(&mut ServerConfig)>(configure_server: 
         .write(&vec![0; CLIENT_WRITES])
         .unwrap();
     pair.drive();
+    assert_eq!(
+        pair.server.incoming_buffer_bytes(),
+        3 * (1200 + BUFFERED_DATAGRAM_OVERHEAD)
+    );
     let incoming = pair.server.waiting_incoming.pop().unwrap();
     assert!(pair.server.waiting_incoming.is_empty());
     let _ = pair.server.try_accept(incoming, pair.time);
@@ -956,15 +967,101 @@ fn test_zero_rtt_incoming_limit<F: FnOnce(&mut ServerConfig)>(configure_server: 
 #[test]
 fn zero_rtt_incoming_buffer_size() {
     test_zero_rtt_incoming_limit(|config| {
-        config.incoming_buffer_size(4000);
+        config.incoming_buffer_size(ZERO_RTT_INCOMING_LIMIT);
     });
 }
 
 #[test]
 fn zero_rtt_incoming_buffer_size_total() {
     test_zero_rtt_incoming_limit(|config| {
-        config.incoming_buffer_size_total(4000);
+        config.incoming_buffer_size_total(ZERO_RTT_INCOMING_LIMIT);
     });
+}
+
+/// Datagrams buffered for a connection attempt take no more memory than they count as toward the
+/// limits, however little each of them carries
+///
+/// The least that passes for a datagram of a connection attempt is the header of a 0-RTT packet
+/// with nothing after it: 16 bytes, with a destination connection ID of 8 bytes, the shortest that
+/// a client may choose. Nothing but that header is looked at before the datagram is buffered.
+#[test]
+fn incoming_buffer_limits_bound_memory() {
+    const LIMIT: u64 = 16 * 1024;
+    for total in [false, true] {
+        for tail in [&[][..], &[0]] {
+            let mut server_config = server_config();
+            let limit = match total {
+                false => {
+                    server_config.incoming_buffer_size(LIMIT);
+                    "the limit per attempt"
+                }
+                true => {
+                    server_config.incoming_buffer_size_total(LIMIT);
+                    "the limit on all attempts"
+                }
+            };
+            let mut pair = Pair::new(Default::default(), server_config);
+            pair.server.handle_incoming = Box::new(|_| IncomingConnectionBehavior::Wait);
+            let mut client_config = client_config();
+            client_config.initial_dst_cid_provider(Arc::new(|| ConnectionId::new(&[0xab; 8])));
+            pair.begin_connect(client_config);
+            pair.drive_client();
+            pair.drive_server();
+            assert_eq!(pair.server.waiting_incoming.len(), 1);
+            assert_eq!(pair.server.incoming_buffer_bytes(), 0);
+
+            // The header of a 0-RTT packet of version 1: the connection ID of the attempt, no
+            // source connection ID and no payload; then `tail`, after the packet
+            let mut datagram = hex!("d0 00000001 08 abababababababab 00 00").to_vec();
+            datagram.extend_from_slice(tail);
+            let start = heap::Held::now();
+            let mut buffered = 0;
+            // The number of datagrams at which they hold the most for what they count as, what
+            // they hold and what they count as then
+            let mut worst = (0, 0, 1);
+            loop {
+                let counted = pair.server.incoming_buffer_bytes();
+                let event = pair.server.handle(
+                    pair.time,
+                    pair.client.addr,
+                    None,
+                    None,
+                    datagram[..].into(),
+                    &mut Vec::new(),
+                );
+                assert!(event.is_none());
+                if pair.server.incoming_buffer_bytes() == counted {
+                    break;
+                }
+                buffered += 1;
+                let (held, counted) = (start.since() as u64, pair.server.incoming_buffer_bytes());
+                if held * worst.2 > worst.1 * counted {
+                    worst = (buffered, held, counted);
+                }
+            }
+            // As many as the limit has room for
+            let counted = pair.server.incoming_buffer_bytes();
+            assert!(buffered > 0 && counted <= LIMIT && counted + counted / buffered > LIMIT);
+            let held = start.since() as u64;
+            assert!(
+                worst.1 <= worst.2,
+                "with {limit} of {LIMIT}, {buffered} datagrams of {} bytes hold {held} bytes, \
+                 {:.1} times the {counted} they count as; at the worst, {} hold {}, {:.1} times \
+                 the {} they count as",
+                datagram.len(),
+                held as f64 / counted as f64,
+                worst.0,
+                worst.1,
+                worst.1 as f64 / worst.2 as f64,
+                worst.2,
+            );
+
+            // They go with the attempt
+            let incoming = pair.server.waiting_incoming.pop().unwrap();
+            pair.server.ignore(incoming);
+            assert_eq!(pair.server.incoming_buffer_bytes(), 0);
+        }
+    }
 }
 
 /// Verify that datagrams arriving while a connection is in the `Accepting` state (between
@@ -4967,4 +5064,309 @@ fn preferred_address() {
 
     let mut pair = Pair::new(Arc::new(EndpointConfig::default()), server_config);
     pair.connect();
+}
+
+/// Stream data that the application hasn't read doesn't keep the buffers it was received in alive
+///
+/// With receive batching, a datagram is a slice of a buffer shared by up to 64 datagrams. Holding
+/// on to that slice would make each frame below hold up to 64 KiB.
+#[test]
+fn unread_stream_data_does_not_hold_receive_buffers() {
+    let _guard = subscribe();
+    let held = [true, false].map(receive_buffers_held_by_unread_stream);
+    assert!(
+        held.iter().all(|&held| held <= 2 * UNREAD_STREAM_DATA),
+        "receive buffers held for {UNREAD_STREAM_DATA} bytes of unread stream data, \
+         read in order and out of order: {held:?}"
+    );
+}
+
+const UNREAD_STREAM_DATA: usize = 16 * 1024;
+
+/// Size of the receive buffers that the server holds on to once the client has sent
+/// `UNREAD_STREAM_DATA` bytes on a stream that the server application doesn't read
+///
+/// The data is sent 1000 bytes at a time, each time along with 60 kB on another stream, which the
+/// server application reads right away.
+fn receive_buffers_held_by_unread_stream(ordered: bool) -> usize {
+    let mut pair = Pair::default();
+    let (client_ch, server_ch) = pair.connect();
+    pair.client_batches = Some(Vec::new());
+    let unread = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    let read = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    let data = vec![0xab; 60_000];
+    let (mut sent, mut read_sent, mut read_len) = (0, 0, 0);
+    while sent < UNREAD_STREAM_DATA {
+        let len = 1000.min(UNREAD_STREAM_DATA - sent);
+        let written = pair.client_send(client_ch, unread).write(&data[..len]);
+        assert_eq!(written.unwrap(), len);
+        let mut filled = 0;
+        while filled < data.len() {
+            filled += pair
+                .client_send(client_ch, read)
+                .write(&data[filled..])
+                .unwrap();
+        }
+        pair.drive();
+        if sent == 0 {
+            assert_eq!(
+                pair.server_streams(server_ch).accept(Dir::Uni),
+                Some(unread)
+            );
+            assert_eq!(pair.server_streams(server_ch).accept(Dir::Uni), Some(read));
+            // Sets the stream's mode without reading anything
+            let mut recv = pair.server_recv(server_ch, unread);
+            let _ = recv.read(ordered).unwrap().finalize();
+        }
+        sent += len;
+        read_sent += data.len();
+        let mut recv = pair.server_recv(server_ch, read);
+        let mut chunks = recv.read(true).unwrap();
+        while let Ok(Some(chunk)) = chunks.next(usize::MAX) {
+            read_len += chunk.bytes.len();
+        }
+        let _ = chunks.finalize();
+        assert_eq!(read_len, read_sent);
+    }
+
+    let batches = pair.client_batches.take().unwrap();
+    let held = || -> usize {
+        let held = batches.iter().filter(|(batch, _)| !batch.is_unique());
+        held.map(|(_, size)| size).sum()
+    };
+    let held_unread = held();
+
+    // Reading the data releases what it held
+    let mut recv = pair.server_recv(server_ch, unread);
+    let mut chunks = recv.read(ordered).unwrap();
+    let mut unread_len = 0;
+    while let Ok(Some(chunk)) = chunks.next(usize::MAX) {
+        unread_len += chunk.bytes.len();
+    }
+    let _ = chunks.finalize();
+    assert_eq!(unread_len, UNREAD_STREAM_DATA);
+    assert_eq!(held(), 0);
+    held_unread
+}
+
+/// Datagrams that the application hasn't read don't keep the buffers they were received in alive
+///
+/// With receive batching, a datagram is a slice of a buffer shared by up to 64 datagrams. Queueing
+/// that slice would make each datagram below hold up to 64 KiB.
+#[test]
+fn unread_datagrams_do_not_hold_receive_buffers() {
+    let _guard = subscribe();
+    let held = [1, 1000].map(receive_buffers_held_by_unread_datagrams);
+    assert!(
+        held == [0, 0],
+        "receive buffers held for {UNREAD_DATAGRAMS} unread datagrams of 1 and of 1000 bytes: \
+         {held:?}"
+    );
+}
+
+const UNREAD_DATAGRAMS: usize = 16;
+
+/// Size of the receive buffers that the server holds on to once the client has sent
+/// `UNREAD_DATAGRAMS` datagrams of `len` bytes, which the server application doesn't read
+///
+/// Each datagram is sent along with 60 kB on a stream, which the server application reads right
+/// away.
+fn receive_buffers_held_by_unread_datagrams(len: usize) -> usize {
+    let mut pair = Pair::default();
+    let (client_ch, server_ch) = pair.connect();
+    pair.client_batches = Some(Vec::new());
+    let read = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    let data = vec![0xab; 60_000];
+    let mut read_len = 0;
+    for round in 0..UNREAD_DATAGRAMS {
+        let datagram = Bytes::copy_from_slice(&data[..len]);
+        pair.client_datagrams(client_ch)
+            .send(datagram, false)
+            .unwrap();
+        let mut filled = 0;
+        while filled < data.len() {
+            filled += pair
+                .client_send(client_ch, read)
+                .write(&data[filled..])
+                .unwrap();
+        }
+        pair.drive();
+        if round == 0 {
+            assert_eq!(pair.server_streams(server_ch).accept(Dir::Uni), Some(read));
+        }
+        let mut recv = pair.server_recv(server_ch, read);
+        let mut chunks = recv.read(true).unwrap();
+        while let Ok(Some(chunk)) = chunks.next(usize::MAX) {
+            read_len += chunk.bytes.len();
+        }
+        let _ = chunks.finalize();
+        assert_eq!(read_len, (round + 1) * data.len());
+    }
+    let held_unread = held_receive_buffers(&pair);
+
+    // Reading the datagrams releases what they held
+    let mut received = 0;
+    while let Some(datagram) = pair.server_datagrams(server_ch).recv() {
+        assert_eq!(&datagram[..], &data[..len]);
+        received += 1;
+    }
+    assert_eq!(received, UNREAD_DATAGRAMS);
+    assert_eq!(held_receive_buffers(&pair), 0);
+    held_unread
+}
+
+/// Size of the client's batches that the server still refers to
+fn held_receive_buffers(pair: &Pair) -> usize {
+    let batches = pair.client_batches.as_ref().unwrap();
+    let held = batches.iter().filter(|(batch, _)| !batch.is_unique());
+    held.map(|(_, size)| size).sum()
+}
+
+/// A connection attempt that the application hasn't accepted yet, and a datagram buffered for it,
+/// don't keep the buffers they were received in alive
+///
+/// With receive batching, a datagram is a slice of a buffer shared by up to 64 datagrams. Keeping
+/// that slice would make the attempt hold up to 64 KiB for as long as the application takes to
+/// decide about it.
+#[test]
+fn waiting_connection_does_not_hold_receive_buffers() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    pair.client_batches = Some(Vec::new());
+    pair.server.handle_incoming = Box::new(|_| IncomingConnectionBehavior::Wait);
+    let client_ch = pair.begin_connect(client_config());
+    drive_client_full_batch(&mut pair);
+    pair.drive_server();
+    assert_eq!(pair.server.waiting_incoming.len(), 1);
+    let held_waiting = held_receive_buffers(&pair);
+
+    // The client retransmits its Initial, which the server buffers for the attempt
+    pair.time = pair.client.next_wakeup().unwrap();
+    drive_client_full_batch(&mut pair);
+    pair.drive_server();
+    assert!(pair.server.incoming_buffer_bytes() > 0);
+    let held_buffered = held_receive_buffers(&pair);
+    assert!(
+        held_waiting == 0 && held_buffered == 0,
+        "receive buffers held by a waiting connection attempt, then along with a datagram \
+         buffered for it: {:?}",
+        [held_waiting, held_buffered]
+    );
+
+    // The attempt completes all the same
+    let incoming = pair.server.waiting_incoming.pop().unwrap();
+    let server_ch = pair.server.try_accept(incoming, pair.time).unwrap();
+    pair.drive();
+    assert!(
+        iter::from_fn(|| pair.client_conn_mut(client_ch).poll())
+            .any(|event| matches!(event, Event::Connected))
+    );
+    assert!(!pair.server_conn_mut(server_ch).is_handshaking());
+    assert_eq!(held_receive_buffers(&pair), 0);
+}
+
+/// What follows the first packet of a datagram doesn't keep the datagram alive while a connection
+/// attempt waits for the application, in the attempt's first datagram or in one buffered for it
+#[test]
+fn waiting_incoming_does_not_pin_coalesced_datagram() {
+    use bytes::BufMut as _;
+
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    pair.server.handle_incoming = Box::new(|_| IncomingConnectionBehavior::Wait);
+    pair.begin_connect(client_config());
+    pair.drive_client();
+    let (time, ecn, initial) = pair.server.inbound.pop_back().unwrap();
+    // A copy, so that the test itself keeps nothing the server received
+    let initial = initial.to_vec();
+
+    // The client's Initial with 16 bytes after it, as if another packet were coalesced. The
+    // Initial is copied out of the datagram, so only those 16 bytes may still point into it.
+    // An empty handle on the datagram's allocation tells whether anything still does.
+    let coalesced = |pair: &mut Pair| {
+        let mut datagram = BytesMut::with_capacity(initial.len() + 16);
+        datagram.extend_from_slice(&initial);
+        datagram.put_bytes(0, 16);
+        let watch = datagram.split_off(datagram.len()).freeze();
+        pair.server.inbound.push_back((time, ecn, datagram));
+        pair.drive_server();
+        watch
+    };
+
+    // 1. The first datagram of a connection attempt that waits for the application
+    let first = coalesced(&mut pair);
+    assert_eq!(pair.server.waiting_incoming.len(), 1);
+
+    // 2. A datagram that the endpoint buffers for the waiting attempt
+    let buffered = coalesced(&mut pair);
+    assert!(pair.server.incoming_buffer_bytes() > 0);
+
+    assert!(
+        first.is_unique() && buffered.is_unique(),
+        "16 bytes kept for a waiting connection attempt pin their {}-byte datagram: first {}, \
+         buffered {}",
+        initial.len() + 16,
+        !first.is_unique(),
+        !buffered.is_unique(),
+    );
+}
+
+/// Has the client send what it has to send in one full batch, made up with datagrams of the same
+/// size that the server drops on sight
+///
+/// Whatever is sent from the same address can share a batch with the client's datagrams.
+fn drive_client_full_batch(pair: &mut Pair) {
+    pair.client.drive(pair.time, pair.server.addr);
+    let len = pair.client.outbound.back().unwrap().1.len();
+    while pair.client.outbound.len() < (usize::from(u16::MAX) / len).min(64) {
+        let transmit = Transmit {
+            destination: pair.server.addr,
+            ecn: None,
+            size: len,
+            segment_size: None,
+            src_ip: None,
+        };
+        // A long header with a connection ID longer than any version allows
+        let filler = Bytes::from(vec![0xff; len]);
+        pair.client.outbound.push_back((transmit, filler));
+    }
+    pair.drive_client();
+}
+
+/// The reason of a close, which the application can keep for as long as it likes, doesn't keep
+/// the buffer it was received in alive
+///
+/// With receive batching, a datagram is a slice of a buffer shared by up to 64 datagrams. Keeping
+/// a slice of it as the reason would make each closed connection hold up to 64 KiB.
+#[test]
+fn close_reason_does_not_hold_receive_buffers() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (client_ch, server_ch) = pair.connect();
+    pair.client_batches = Some(Vec::new());
+    let reason = Bytes::from(vec![b'x'; 1000]);
+    let now = pair.time;
+    pair.client_conn_mut(client_ch)
+        .close(now, VarInt::from_u32(42), reason.clone());
+    drive_client_full_batch(&mut pair);
+    pair.drive_server();
+    let mut lost = None;
+    while let Some(event) = pair.server_conn_mut(server_ch).poll() {
+        if let Event::ConnectionLost { reason } = event {
+            lost = Some(reason);
+        }
+    }
+    let Some(ConnectionError::ApplicationClosed(close)) = &lost else {
+        panic!("connection not lost to the close: {lost:?}");
+    };
+    assert_eq!(close.reason, reason);
+    let held = held_receive_buffers(&pair);
+    assert_eq!(
+        held, 0,
+        "receive buffers held by the reason of a close: {held}"
+    );
+
+    // Dropping the error releases what it held
+    drop(lost);
+    assert_eq!(held_receive_buffers(&pair), 0);
 }

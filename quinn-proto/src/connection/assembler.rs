@@ -149,8 +149,6 @@ impl Assembler {
         }
     }
 
-    // Note: If a packet contains many frames from the same stream, the estimated over-allocation
-    // will be much higher because we are counting the same allocation multiple times.
     pub(super) fn insert(
         &mut self,
         mut offset: u64,
@@ -168,11 +166,8 @@ impl Assembler {
             // Discard duplicate data
             for duplicate in recvd.replace(offset..offset + bytes.len() as u64) {
                 if duplicate.start > offset {
-                    let buffer = Buffer::new(
-                        offset,
-                        bytes.split_to((duplicate.start - offset) as usize),
-                        allocation_size,
-                    );
+                    let buffer =
+                        Buffer::new(offset, &bytes.split_to((duplicate.start - offset) as usize));
                     self.buffered += buffer.bytes.len();
                     self.allocated += buffer.allocation_size;
                     self.data.push(buffer);
@@ -193,7 +188,7 @@ impl Assembler {
 
         // No early return when empty: the dedup loop above may already have pushed chunks.
         if !bytes.is_empty() {
-            let buffer = Buffer::new(offset, bytes, allocation_size);
+            let buffer = Buffer::new(offset, &bytes);
             self.buffered += buffer.bytes.len();
             self.allocated += buffer.allocation_size;
             self.data.push(buffer);
@@ -206,9 +201,8 @@ impl Assembler {
         let over_allocation = self.allocated - buffered;
         // Rationale: on the one hand, we want to defragment rarely, ideally never
         // in non-pathological scenarios. However, a pathological or malicious
-        // peer could send us one-byte frames, and since we use reference-counted
-        // buffers in order to prevent copying, this could result in keeping a lot
-        // of memory allocated. This limits over-allocation in proportion to the
+        // peer could send us the same data over and over again, which would be
+        // kept until read. This limits over-allocation in proportion to the
         // buffered data. The constants are chosen somewhat arbitrarily and try to
         // balance between defragmentation overhead and over-allocation.
         let threshold = 32768.max(buffered * 3 / 2);
@@ -264,14 +258,13 @@ struct Buffer {
 }
 
 impl Buffer {
-    /// Constructs a new fragmented Buffer
-    fn new(offset: u64, bytes: Bytes, allocation_size: usize) -> Self {
-        Self {
-            offset,
-            bytes,
-            allocation_size,
-            defragmented: false,
-        }
+    /// Constructs a new Buffer with a copy of received data
+    ///
+    /// Received data is a slice of the buffer its datagram was received in, which may be shared
+    /// by a whole batch of datagrams. Referring to it would keep all of that buffer allocated
+    /// until the data is read, however small the slice.
+    fn new(offset: u64, bytes: &[u8]) -> Self {
+        Self::new_defragmented(offset, Bytes::copy_from_slice(bytes))
     }
 
     /// Constructs a new defragmented Buffer
@@ -679,10 +672,7 @@ mod test {
         x.insert(0, Bytes::from_static(b"ab"), 2).unwrap();
         assert_eq!(x.data.len(), 0);
         x.insert(2, Bytes::from_static(b"cd"), 2).unwrap();
-        assert_eq!(
-            x.data.peek(),
-            Some(&Buffer::new(3, Bytes::from_static(b"d"), 2))
-        );
+        assert_eq!(x.data.peek(), Some(&Buffer::new(3, b"d")));
     }
 
     #[test]

@@ -26,6 +26,17 @@ pub(crate) struct DatagramConnectionEvent {
     pub(crate) remaining: Option<BytesMut>,
 }
 
+impl DatagramConnectionEvent {
+    /// The same datagram, in allocations of its own rather than the buffer it was received in
+    pub(crate) fn into_owned(self) -> Self {
+        Self {
+            first_decode: self.first_decode.into_owned(),
+            remaining: self.remaining.map(|rest| BytesMut::from(&rest[..])),
+            ..self
+        }
+    }
+}
+
 /// Events sent from a Connection to an Endpoint
 #[derive(Debug)]
 pub struct EndpointEvent(pub(crate) EndpointEventInner);
