@@ -63,11 +63,11 @@ rustls-pki-types = { workspace = true, features = ["web"] } # only added as depe
 web-time = { workspace = true }
 
 [dev-dependencies]
-assert_matches = { workspace = true }
-hex-literal = { workspace = true  }
+assert_matches = "1.1"
+hex-literal = "1"
 rcgen = { workspace = true }
 tracing-subscriber = { workspace = true }
-wasm-bindgen-test = { workspace = true }
+wasm-bindgen-test = { version = "0.3.45" }
 
 [lints]
 workspace = true

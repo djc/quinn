@@ -73,15 +73,15 @@ web-time = { workspace = true }
 
 [dev-dependencies]
 anyhow = { workspace = true }
-crc = { workspace = true }
-bencher = { workspace = true }
-directories-next = { workspace = true }
+crc = "3"
+bencher = "0.1.5"
+directories-next = "2"
 rand = { workspace = true }
 rcgen = { workspace = true }
 clap = { workspace = true }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "time", "macros", "test-util"] }
 tracing-subscriber = { workspace = true }
-url = { workspace = true }
+url = "2"
 
 [build-dependencies]
 cfg_aliases = { workspace = true }
