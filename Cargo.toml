@@ -15,18 +15,13 @@ categories = ["network-programming", "asynchronous"]
 anyhow = "1.0.22"
 arbitrary = { version = "1.0.1", features = ["derive"] }
 async-io = "2"
-assert_matches = "1.1"
 aws-lc-rs = { version = "1.9", default-features = false }
-bencher = "0.1.5"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
-crc = "3"
-directories-next = "2"
 fastbloom = { version = "0.17", default-features = false }
 futures-io = "0.3.19"
 getrandom = { version = "0.4", default-features = false }
 hdrhistogram = { version = "7.2", default-features = false }
-hex-literal = "1"
 lru-slab = "0.1.2"
 log = "0.4"
 pin-project-lite = "0.2"
@@ -48,8 +43,6 @@ tinyvec = { version = "1.1", features = ["alloc"] }
 tokio = { version = "1.28.1", features = ["sync"] }
 tracing = { version = "0.1.10", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3.0", default-features = false, features = ["env-filter", "fmt", "ansi", "time", "local-time"] }
-url = "2"
-wasm-bindgen-test = { version = "0.3.45" }
 web-time = "1"
 windows-sys = { version = ">=0.52, <0.102", features = ["Win32_Foundation", "Win32_System_IO", "Win32_Networking_WinSock"] }
 cfg_aliases = "0.2"
